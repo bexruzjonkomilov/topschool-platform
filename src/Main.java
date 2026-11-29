@@ -116,6 +116,7 @@ public class Main {
             case "/manifest.json" -> { staticFile(x, "manifest.json", "application/manifest+json; charset=utf-8"); return; }
             case "/sw.js" -> { staticFile(x, "sw.js", "text/javascript; charset=utf-8"); return; }
             case "/icon.png" -> { icon(x); return; }
+            case "/logo.jpg" -> { staticFile(x, "logo.jpg", "image/jpeg"); return; }
             case "/logo" -> {
                 String logoFile;
                 synchronized (db) { logoFile = db.logo; }
