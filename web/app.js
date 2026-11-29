@@ -475,7 +475,7 @@ function player(file) {
 }
 function head() {
   const role = {OWNER: 'Owner', ADMIN: 'Administrator', TEACHER: 'O‘qituvchi', STUDENT: 'Student'}[S.me.role] || S.me.role;
-  return `<header><img src="/logo" alt="logo"><div><b>TOP SCHOOL ACADEMY</b><small>${esc(S.me.name)} · ${role}</small></div></header>`;
+  return `<header><img src="/logo.jpg" alt="logo"><div><b>TOP SCHOOL ACADEMY</b><small>${esc(S.me.name)} · ${role}</small></div></header>`;
 }
 function uploadForm(kind, label, accept, extraHtml = '') {
   return `<form class="card upload" data-kind="${kind}"><b>${label}</b><br><br>${extraHtml}<input type="file" name="file" accept="${accept}" required>
@@ -797,7 +797,7 @@ function render() {
   document.body.classList.toggle('exam-mode', !!E?.active && !!S);
   if (!S) {
     nav.innerHTML = '';
-    app.innerHTML = `<div class="login"><img src="/logo" alt="logo"><h1>Top School Academy</h1><small>Bilim — kelajak kapitali</small>
+    app.innerHTML = `<div class="login"><img src="/logo.jpg" alt="logo"><h1>Top School Academy</h1><small>Bilim — kelajak kapitali</small>
     <form id="login"><input name="login" placeholder="Login" autocapitalize="none" autocomplete="username" required>
     <input name="password" type="password" placeholder="Parol" autocomplete="current-password" required><button class="wide">Kirish</button></form></div>`;
     return;
