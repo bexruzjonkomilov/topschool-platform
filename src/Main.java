@@ -874,16 +874,84 @@ public class Main {
 
     static void media(HttpExchange x, String file) throws Exception {
         Path p = Store.UPLOADS.resolve(Paths.get(file).getFileName().toString()).normalize();
-        if (!p.startsWith(Store.UPLOADS.normalize()) || !Files.exists(p)) {
+        if (!p.startsWith(Store.UPLOADS.normalize()) || !Files.exists(p) || !Files.isRegularFile(p)) {
             throw new Fail(404, "Fayl topilmadi");
         }
         String lower = p.getFileName().toString().toLowerCase();
         String mime = lower.endsWith(".png") ? "image/png"
                 : (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) ? "image/jpeg"
+                : lower.endsWith(".webp") ? "image/webp"
                 : lower.endsWith(".webm") ? "video/webm"
+                : lower.endsWith(".mov") ? "video/quicktime"
                 : "video/mp4";
-        byte[] bytes = Files.readAllBytes(p);
-        send(x, 200, mime, bytes);
+
+        long total = Files.size(p);
+        Headers respHeaders = x.getResponseHeaders();
+        respHeaders.set("Content-Type", mime);
+        respHeaders.set("Accept-Ranges", "bytes");
+
+        String rangeHeader = x.getRequestHeaders().getFirst("Range");
+        long start = 0;
+        long end = total - 1;
+        boolean partial = false;
+
+        if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+            partial = true;
+            String spec = rangeHeader.substring("bytes=".length()).split(",")[0].trim();
+            int dash = spec.indexOf('-');
+            if (dash >= 0) {
+                String sPart = spec.substring(0, dash).trim();
+                String ePart = spec.substring(dash + 1).trim();
+                if (!sPart.isEmpty()) {
+                    start = Long.parseLong(sPart);
+                    end = ePart.isEmpty() ? (total - 1) : Math.min(Long.parseLong(ePart), total - 1);
+                } else if (!ePart.isEmpty()) {
+                    long suffix = Long.parseLong(ePart);
+                    start = Math.max(0, total - suffix);
+                    end = total - 1;
+                }
+            }
+            if (start < 0 || start >= total || start > end) {
+                respHeaders.set("Content-Range", "bytes */" + total);
+                x.sendResponseHeaders(416, -1);
+                x.close();
+                return;
+            }
+        }
+
+        long contentLength = end - start + 1;
+        if (partial) {
+            respHeaders.set("Content-Range", "bytes " + start + "-" + end + "/" + total);
+            x.sendResponseHeaders(206, contentLength);
+        } else {
+            x.sendResponseHeaders(200, contentLength);
+        }
+
+        if ("HEAD".equalsIgnoreCase(x.getRequestMethod())) {
+            x.close();
+            return;
+        }
+
+        try (InputStream in = Files.newInputStream(p); OutputStream out = x.getResponseBody()) {
+            long skipped = 0;
+            while (skipped < start) {
+                long n = in.skip(start - skipped);
+                if (n <= 0) break;
+                skipped += n;
+            }
+            byte[] buf = new byte[65536];
+            long remaining = contentLength;
+            while (remaining > 0) {
+                int toRead = (int) Math.min(buf.length, remaining);
+                int read = in.read(buf, 0, toRead);
+                if (read < 0) break;
+                out.write(buf, 0, read);
+                remaining -= read;
+            }
+            out.flush();
+        } finally {
+            x.close();
+        }
     }
 
     static void staticFile(HttpExchange x, String name, String mime) throws Exception {
