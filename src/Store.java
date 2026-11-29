@@ -118,10 +118,24 @@ public class Store implements Serializable {
     static Store load() throws Exception {
         Files.createDirectories(UPLOADS);
         Files.createDirectories(BACKUPS);
+        Path seedDir = Path.of("seed-data");
+        Path seedUploads = seedDir.resolve("uploads");
+        if (Files.isDirectory(seedUploads)) {
+            try (var stream = Files.list(seedUploads)) {
+                stream.filter(Files::isRegularFile).forEach(srcFile -> {
+                    Path dstFile = UPLOADS.resolve(srcFile.getFileName());
+                    if (!Files.exists(dstFile)) {
+                        try {
+                            Files.copy(srcFile, dstFile, StandardCopyOption.REPLACE_EXISTING);
+                        } catch (Exception ignored) {}
+                    }
+                });
+            }
+        }
         Path db = DIR.resolve("db.bin");
-        Path seedDb = Path.of("seed-data").resolve("db.bin");
+        Path seedDb = seedDir.resolve("db.bin");
         Path exam = DIR.resolve("exam.bin");
-        Path seedExam = Path.of("seed-data").resolve("exam.bin");
+        Path seedExam = seedDir.resolve("exam.bin");
         if (!Files.exists(db) && Files.exists(seedDb)) {
             Files.copy(seedDb, db, StandardCopyOption.REPLACE_EXISTING);
         }
