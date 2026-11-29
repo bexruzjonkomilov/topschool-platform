@@ -10,7 +10,7 @@ import javax.imageio.ImageIO;
 
 /** Sertifikatni rasm qilib chizadi va A4 (landshaft) PDF ichiga joylaydi. */
 public class Certificate {
-    static final int W = 2105, H = 1488, PASS = 60;
+    static final int W = 2105, H = 1488, PASS = 70;
     static final Color NAVY = new Color(0x0B1437);
     static final Color GOLD = new Color(0xB88A2E);
     static final Color GREY = new Color(0x5B6175);
