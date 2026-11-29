@@ -1,5 +1,6 @@
 import java.io.*;
 import java.nio.file.*;
+import java.nio.file.StandardCopyOption;
 import java.security.SecureRandom;
 import java.security.spec.KeySpec;
 import java.time.LocalDate;
@@ -118,6 +119,15 @@ public class Store implements Serializable {
         Files.createDirectories(UPLOADS);
         Files.createDirectories(BACKUPS);
         Path db = DIR.resolve("db.bin");
+        Path seedDb = Path.of("seed-data").resolve("db.bin");
+        Path exam = DIR.resolve("exam.bin");
+        Path seedExam = Path.of("seed-data").resolve("exam.bin");
+        if (!Files.exists(db) && Files.exists(seedDb)) {
+            Files.copy(seedDb, db, StandardCopyOption.REPLACE_EXISTING);
+        }
+        if (!Files.exists(exam) && Files.exists(seedExam)) {
+            Files.copy(seedExam, exam, StandardCopyOption.REPLACE_EXISTING);
+        }
         Store s;
         if (Files.exists(db)) {
             try (var in = new ObjectInputStream(Files.newInputStream(db))) {
