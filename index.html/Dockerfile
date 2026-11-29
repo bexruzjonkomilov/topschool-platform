@@ -1,0 +1,13 @@
+FROM eclipse-temurin:21-jdk
+
+WORKDIR /app
+
+COPY src ./src
+COPY web ./web
+COPY *.txt ./
+
+RUN mkdir -p out && javac -encoding UTF-8 -d out src/*.java
+
+EXPOSE 8090
+
+CMD ["java", "-cp", "out", "Main"]

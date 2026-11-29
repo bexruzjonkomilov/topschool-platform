@@ -1,0 +1,10 @@
+services:
+  topschool:
+    build: .
+    container_name: topschool_app
+    ports:
+      - "8090:8090"
+    volumes:
+      - ./data:/app/data
+      - ./backups:/app/backups
+      - ./web:/app/web

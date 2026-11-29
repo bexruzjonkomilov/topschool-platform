@@ -1,0 +1,12 @@
+.idea/
+backups/
+**/out/
+**/data/ai-key.txt
+**/data/owner-parol.txt
+**/data/db.bin
+**/data/exam.bin
+**/data/uploads/
+**/ERROR
+**/CACHED
+**/resolve
+**/transferring
