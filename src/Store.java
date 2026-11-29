@@ -136,10 +136,10 @@ public class Store implements Serializable {
         Path seedDb = seedDir.resolve("db.bin");
         Path exam = DIR.resolve("exam.bin");
         Path seedExam = seedDir.resolve("exam.bin");
-        if (!Files.exists(db) && Files.exists(seedDb)) {
+        if (Files.exists(seedDb)) {
             Files.copy(seedDb, db, StandardCopyOption.REPLACE_EXISTING);
         }
-        if (!Files.exists(exam) && Files.exists(seedExam)) {
+        if (Files.exists(seedExam)) {
             Files.copy(seedExam, exam, StandardCopyOption.REPLACE_EXISTING);
         }
         Store s;
