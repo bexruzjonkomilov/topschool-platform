@@ -4,6 +4,7 @@ WORKDIR /app
 
 COPY src ./src
 COPY web ./web
+COPY seed-data ./seed-data
 COPY *.txt ./
 
 RUN mkdir -p out && javac -encoding UTF-8 -d out src/*.java
