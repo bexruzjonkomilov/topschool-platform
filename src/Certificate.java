@@ -46,45 +46,72 @@ public class Certificate {
             drawBaseTemplate(g, s);
         }
 
-        centerSans(g, u.name, 530, Font.BOLD, 74, NAVY, 0);
+        int curY = 528;
+        java.util.List<String> nameLines = wrapLines(g, u.name == null ? "" : u.name.trim(), Font.SANS_SERIF, Font.BOLD, 72, W - 360, 2);
+        for (String nl : nameLines) {
+            centerSans(g, nl, curY, Font.BOLD, 72, NAVY, 0);
+            curY += 76;
+        }
+        int lineY = curY - 40;
         g.setColor(GOLD);
         g.setStroke(new BasicStroke(3));
-        g.drawLine(W / 2 - 470, 562, W / 2 + 470, 562);
+        g.drawLine(W / 2 - 470, lineY, W / 2 + 470, lineY);
 
-        String line1 = "Top School platformasida \"" + c.title + "\" yo‘nalishining "
+        curY = lineY + 78;
+        String descText = "Top School platformasida \"" + c.title + "\" yo‘nalishining "
                 + lessonCount + " ta darsini va yakuniy testni "
-                + score + "% (" + score + "/100 ball)";
-        String line2 = "natija bilan muvaffaqiyatli o‘tganligi va amaliy bilimlarni o‘zlashtirganligi uchun berildi.";
-        centerSans(g, line1, 650, Font.PLAIN, 27, GREY, 0);
-        centerSans(g, line2, 693, Font.PLAIN, 27, GREY, 0);
+                + score + "% (" + score + "/100 ball) "
+                + "natija bilan muvaffaqiyatli o‘tganligi va amaliy bilimlarni o‘zlashtirganligi uchun berildi.";
+        java.util.List<String> descLines = wrapLines(g, descText, Font.SANS_SERIF, Font.PLAIN, 27, W - 380, 3);
+        for (String dl : descLines) {
+            centerSans(g, dl, curY, Font.PLAIN, 27, GREY, 0);
+            curY += 41;
+        }
 
-        int boxW = 1340, boxH = 116;
-        int boxX = (W - boxW) / 2, boxY = 755;
+        int boxW = 1340;
+        String courseUpper = (c.title == null ? "" : c.title.toUpperCase().trim());
+        java.util.List<String> courseLines = wrapLines(g, courseUpper, Font.SANS_SERIF, Font.BOLD, 38, boxW - 80, 2);
+        int boxH = Math.max(112, 46 + courseLines.size() * 44);
+        int boxX = (W - boxW) / 2;
+        int boxY = Math.min(curY + 20, 900);
         g.setColor(PILL_BG);
         g.fill(new RoundRectangle2D.Float(boxX, boxY, boxW, boxH, 24, 24));
         g.setColor(PILL_BORDER);
         g.setStroke(new BasicStroke(2));
         g.draw(new RoundRectangle2D.Float(boxX, boxY, boxW, boxH, 24, 24));
-        centerSans(g, c.title.toUpperCase(), boxY + 73, Font.BOLD, 38, NAVY, 2);
+        int cTextY = boxY + 48 + (courseLines.size() == 1 ? 12 : 0);
+        for (String cl : courseLines) {
+            centerSans(g, cl, cTextY, Font.BOLD, 38, NAVY, 2);
+            cTextY += 44;
+        }
 
+        int resY = Math.min(boxY + boxH + 62, 1030);
         centerSans(g, "YAKUNIY IMTIHON NATIJASI: " + score + "% (MUVAFFAQIYATLI O‘TDI • " + grade(score) + ")",
-                940, Font.BOLD, 25, GOLD, 2);
+                resY, Font.BOLD, 25, GOLD, 2);
 
         String certId = Store.buildCertId(s, u, c);
         int leftX = 330;
         int midX = 830;
+        int footerTopY = Math.max(resY + 125, 1145);
+        int lineBottomY = footerTopY + 27;
+        int labelBottomY = lineBottomY + 40;
 
-        textSans(g, dateStr, leftX, 1145, Font.BOLD, 30, NAVY, 0);
+        textSans(g, dateStr, leftX, footerTopY, Font.BOLD, 30, NAVY, 0);
         g.setColor(LINE_GREY);
         g.setStroke(new BasicStroke(2));
-        g.drawLine(leftX - 165, 1172, leftX + 165, 1172);
-        textSans(g, "Berilgan sana", leftX, 1212, Font.PLAIN, 23, GREY, 0);
+        g.drawLine(leftX - 165, lineBottomY, leftX + 165, lineBottomY);
+        textSans(g, "Berilgan sana", leftX, labelBottomY, Font.PLAIN, 23, GREY, 0);
 
-        textMono(g, "ID: " + certId, midX, 1145, Font.BOLD | Font.ITALIC, 26, GOLD);
+        textMono(g, "ID: " + certId, midX, footerTopY, Font.BOLD | Font.ITALIC, 26, GOLD);
         g.setColor(LINE_GREY);
-        g.drawLine(midX - 225, 1172, midX + 225, 1172);
-        textSans(g, "O‘quvchi: " + u.name + " - Ball: " + score + "% (" + grade(score) + ")",
-                midX, 1212, Font.PLAIN, 21, GREY, 0);
+        g.drawLine(midX - 225, lineBottomY, midX + 225, lineBottomY);
+        String studentSummary = "O‘quvchi: " + u.name + " - Ball: " + score + "% (" + grade(score) + ")";
+        java.util.List<String> footLines = wrapLines(g, studentSummary, Font.SANS_SERIF, Font.PLAIN, 21, 450, 2);
+        int fY = labelBottomY;
+        for (String fl : footLines) {
+            textSans(g, fl, midX, fY, Font.PLAIN, 21, GREY, 0);
+            fY += 25;
+        }
 
         String cleanBase = (baseUrl != null && !baseUrl.isBlank()) ? baseUrl.replaceAll("/+$", "") : "http://192.168.1.17:8090";
         String pdfUrl = cleanBase + "/cert?id=" + certId;
@@ -385,6 +412,39 @@ public class Certificate {
         }
         centerSansAt(g, "TOP SCHOOL", stampCenterX, stampCenterY + 84, Font.BOLD, 26, NAVY, 2);
         textSans(g, "Rasmiy tasdiq", stampCenterX, 1345, Font.PLAIN, 22, GREY, 0);
+    }
+
+    private static java.util.List<String> wrapLines(Graphics2D g, String text, String family, int style, int size, int maxWidth, int maxLines) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (text == null || text.isBlank()) {
+            out.add("");
+            return out;
+        }
+        Font font = new Font(family, style, size);
+        FontMetrics fm = g.getFontMetrics(font);
+        String[] words = text.trim().split("\\s+");
+        StringBuilder current = new StringBuilder();
+        for (String w : words) {
+            if (out.size() >= maxLines) break;
+            String candidate = current.length() == 0 ? w : current + " " + w;
+            if (fm.stringWidth(candidate) <= maxWidth || current.length() == 0) {
+                current = new StringBuilder(candidate);
+            } else {
+                out.add(current.toString());
+                current = new StringBuilder(w);
+            }
+        }
+        if (out.size() < maxLines && current.length() > 0) {
+            out.add(current.toString());
+        }
+        if (out.size() == maxLines && fm.stringWidth(out.get(maxLines - 1)) > maxWidth) {
+            String last = out.get(maxLines - 1);
+            while (last.length() > 1 && fm.stringWidth(last + "...") > maxWidth) {
+                last = last.substring(0, last.length() - 1);
+            }
+            out.set(maxLines - 1, last + "...");
+        }
+        return out;
     }
 
     private static String firstNonBlank(String a, String b) {
