@@ -35,8 +35,85 @@ public class Certificate {
 
         var img = new BufferedImage(W, H, BufferedImage.TYPE_INT_RGB);
         Graphics2D g = img.createGraphics();
-        g.setColor(Color.WHITE);
-        g.fillRect(0, 0, W, H);
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+
+        drawBaseTemplate(g, s);
+
+        String studentName = (u.name == null || u.name.isBlank()) ? "O‘quvchi" : u.name.trim();
+        String courseTitle = (c.title == null || c.title.isBlank()) ? "Yo‘nalish" : c.title.trim();
+
+        int curY = 528;
+        java.util.List<String> nameLines = wrapLines(g, studentName, Font.SANS_SERIF, Font.BOLD, 72, W - 360, 2);
+        for (String nl : nameLines) {
+            centerSans(g, nl, curY, Font.BOLD, 72, NAVY, 0);
+            curY += 76;
+        }
+
+        int lineY = curY - 40;
+        g.setColor(GOLD);
+        g.setStroke(new BasicStroke(3));
+        g.drawLine(W / 2 - 470, lineY, W / 2 + 470, lineY);
+
+        curY = lineY + 78;
+        String descText = "Top School platformasida \"" + courseTitle + "\" yo‘nalishining "
+                + lessonCount + " ta darsini va yakuniy testni "
+                + score + "% (" + score + "/100 ball) "
+                + "natija bilan muvaffaqiyatli o‘tganligi va amaliy bilimlarni o‘zlashtirganligi uchun berildi.";
+        java.util.List<String> descLines = wrapLines(g, descText, Font.SANS_SERIF, Font.PLAIN, 27, W - 380, 3);
+        for (String dl : descLines) {
+            centerSans(g, dl, curY, Font.PLAIN, 27, GREY, 0);
+            curY += 41;
+        }
+
+        int boxW = 1340;
+        String courseUpper = courseTitle.toUpperCase();
+        java.util.List<String> courseLines = wrapLines(g, courseUpper, Font.SANS_SERIF, Font.BOLD, 38, boxW - 80, 2);
+        int boxH = Math.max(112, 46 + courseLines.size() * 44);
+        int boxX = (W - boxW) / 2;
+        int boxY = Math.min(curY + 20, 890);
+
+        g.setColor(PILL_BG);
+        g.fill(new RoundRectangle2D.Float(boxX, boxY, boxW, boxH, 24, 24));
+        g.setColor(PILL_BORDER);
+        g.setStroke(new BasicStroke(2));
+        g.draw(new RoundRectangle2D.Float(boxX, boxY, boxW, boxH, 24, 24));
+
+        int cTextY = boxY + 48 + (courseLines.size() == 1 ? 12 : 0);
+        for (String cl : courseLines) {
+            centerSans(g, cl, cTextY, Font.BOLD, 38, NAVY, 2);
+            cTextY += 44;
+        }
+
+        int resY = Math.min(boxY + boxH + 62, 1025);
+        centerSans(g, "YAKUNIY IMTIHON NATIJASI: " + score + "% (MUVAFFAQIYATLI O‘TDI • " + grade(score) + ")",
+                resY, Font.BOLD, 25, GOLD, 2);
+
+        String certId = Store.buildCertId(s, u, c);
+        int leftX = 330;
+        int midX = 830;
+        int footerTopY = Math.max(resY + 125, 1145);
+        int lineBottomY = footerTopY + 27;
+        int labelBottomY = lineBottomY + 40;
+
+        textSans(g, dateStr, leftX, footerTopY, Font.BOLD, 30, NAVY, 0);
+        g.setColor(LINE_GREY);
+        g.setStroke(new BasicStroke(2));
+        g.drawLine(leftX - 165, lineBottomY, leftX + 165, lineBottomY);
+        textSans(g, "Berilgan sana", leftX, labelBottomY, Font.PLAIN, 23, GREY, 0);
+
+        textMono(g, "ID: " + certId, midX, footerTopY, Font.BOLD | Font.ITALIC, 26, GOLD);
+        g.setColor(LINE_GREY);
+        g.drawLine(midX - 225, lineBottomY, midX + 225, lineBottomY);
+        String studentSummary = "O‘quvchi: " + studentName + " - Ball: " + score + "% (" + grade(score) + ")";
+        java.util.List<String> footLines = wrapLines(g, studentSummary, Font.SANS_SERIF, Font.PLAIN, 21, 450, 2);
+        int fY = labelBottomY;
+        for (String fl : footLines) {
+            textSans(g, fl, midX, fY, Font.PLAIN, 21, GREY, 0);
+            fY += 25;
+        }
+
         g.dispose();
 
         var jpg = new ByteArrayOutputStream();
