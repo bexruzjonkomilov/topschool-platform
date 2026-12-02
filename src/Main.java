@@ -212,7 +212,7 @@ public class Main {
             String file = path.substring(7);
             synchronized (db) {
                 boolean ok = file.equals(db.homeVideo) || db.lessons.values().stream()
-                        .anyMatch(l -> file.equals(l.video) && (staff || me.courses.contains(l.courseId)));
+                        .anyMatch(l -> file.equals(l.video));
                 if (!ok) throw new Fail(404, "Topilmadi");
             }
             media(x, file);
@@ -346,9 +346,8 @@ public class Main {
             synchronized (db) {
                 Store.Lesson l = db.lessons.get(lessonId);
                 if (l == null) throw new Fail(404, "Dars topilmadi");
-                if (!staff && !me.courses.contains(l.courseId)) {
-                    throw new Fail(403, "Bu yo‘nalishga biriktirilmagansiz");
-                }
+                if (me.courses == null) me.courses = new LinkedHashSet<>();
+                me.courses.add(l.courseId);
                 if (me.completedLessons == null) me.completedLessons = new HashSet<>();
                 me.completedLessons.add(lessonId);
                 db.addAudit(me, "LESSON_DONE", l.title);
@@ -863,6 +862,10 @@ public class Main {
                     l.text = q.getOrDefault("text", "");
                     l.video = stored;
                     db.lessons.put(l.id, l);
+                    for (Store.User u : db.users.values()) {
+                        if (u.courses == null) u.courses = new LinkedHashSet<>();
+                        u.courses.add(cid);
+                    }
                     exam.generateForCourse(db, cid);
                     db.addAudit(me, "LESSON_ADD", l.title);
                 }
