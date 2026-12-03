@@ -20,7 +20,7 @@ public class Store implements Serializable {
     // >>> OWNER BOSHLANG'ICH PAROLI (kamida 6 belgi) <<<
     static final String OWNER_PAROL = System.getenv().getOrDefault("OWNER_PASSWORD", "bexruzjon01");
 
-    // PostgreSQL ulanish sozlamalari
+    // PostgreSQL standart sozlamalari (env o'zgaruvchilar bilan ustiga yoziladi)
     static final String DB_URL  = System.getenv().getOrDefault("DB_URL",  "jdbc:postgresql://localhost:5432/topschool");
     static final String DB_USER = System.getenv().getOrDefault("DB_USER", "topschool_user");
     static final String DB_PASS = System.getenv().getOrDefault("DB_PASS", "topschool123");
@@ -77,7 +77,44 @@ public class Store implements Serializable {
     String homeVideo, logo, certBackground;
 
     static Connection connect() throws SQLException {
-        return DriverManager.getConnection(DB_URL, DB_USER, DB_PASS);
+        String rawUrl = System.getenv().getOrDefault("DB_URL", DB_URL).trim();
+        String envUser = System.getenv("DB_USER");
+        String envPass = System.getenv("DB_PASS");
+
+        String jdbcUrl = rawUrl;
+        String user = (envUser != null && !envUser.isBlank()) ? envUser.trim() : DB_USER;
+        String pass = (envPass != null && !envPass.isBlank()) ? envPass.trim() : DB_PASS;
+
+        if (rawUrl.startsWith("postgres://") || rawUrl.startsWith("postgresql://")) {
+            boolean schemePostgresql = rawUrl.startsWith("postgresql://");
+            String withoutScheme = schemePostgresql
+                    ? rawUrl.substring("postgresql://".length())
+                    : rawUrl.substring("postgres://".length());
+
+            int atIdx = withoutScheme.indexOf('@');
+            if (atIdx > 0) {
+                String userInfo = withoutScheme.substring(0, atIdx);
+                String hostAndDb = withoutScheme.substring(atIdx + 1);
+                int colonIdx = userInfo.indexOf(':');
+                if (colonIdx > 0) {
+                    if (envUser == null || envUser.isBlank()) user = userInfo.substring(0, colonIdx);
+                    if (envPass == null || envPass.isBlank()) pass = userInfo.substring(colonIdx + 1);
+                } else if (envUser == null || envUser.isBlank()) {
+                    user = userInfo;
+                }
+                jdbcUrl = "jdbc:postgresql://" + hostAndDb;
+            } else {
+                jdbcUrl = "jdbc:postgresql://" + withoutScheme;
+            }
+        } else if (!rawUrl.startsWith("jdbc:")) {
+            jdbcUrl = "jdbc:postgresql://" + rawUrl;
+        }
+
+        if (jdbcUrl.contains("render.com") && !jdbcUrl.contains("sslmode=")) {
+            jdbcUrl = jdbcUrl + (jdbcUrl.contains("?") ? "&sslmode=require" : "?sslmode=require");
+        }
+
+        return DriverManager.getConnection(jdbcUrl, user, pass);
     }
 
     void markDirty() {
@@ -427,7 +464,7 @@ public class Store implements Serializable {
             }
         }
 
-        System.out.println("PostgreSQL bazasi muvaffaqiyatli ulandi: " + DB_URL);
+        System.out.println("PostgreSQL bazasi muvaffaqiyatli ulandi!");
         return s;
     }
 
