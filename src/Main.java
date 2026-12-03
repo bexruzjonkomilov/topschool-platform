@@ -3,7 +3,6 @@ import java.awt.*;
 import java.awt.image.BufferedImage;
 import java.io.*;
 import java.net.*;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.MessageDigest;
 import java.time.LocalDate;
@@ -53,12 +52,23 @@ public class Main {
             for (Integer cid : db.courses.keySet()) {
                 exam.generateForCourse(db, cid);
             }
+            db.saveIfDirty();
         }
         int port = args.length > 0 ? Integer.parseInt(args[0]) : 8090;
-        HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+        HttpServer server = HttpServer.create(new InetSocketAddress(port), 256);
         server.createContext("/", Main::handle);
-        server.setExecutor(Executors.newCachedThreadPool());
+
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                16,
+                128,
+                60L,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(2000),
+                new ThreadPoolExecutor.CallerRunsPolicy()
+        );
+        server.setExecutor(pool);
         server.start();
+
         System.out.println("Kompyuterda:  http://localhost:" + port);
         for (var ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
             for (var a : Collections.list(ni.getInetAddresses())) {
@@ -71,7 +81,10 @@ public class Main {
 
     static void handle(HttpExchange x) {
         try (x) {
-            x.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
+            Headers h = x.getResponseHeaders();
+            h.set("X-Content-Type-Options", "nosniff");
+            h.set("X-Frame-Options", "SAMEORIGIN");
+            h.set("Referrer-Policy", "no-referrer");
             try {
                 route(x);
             } catch (Fail f) {
@@ -89,7 +102,7 @@ public class Main {
 
     static String requestBaseUrl(HttpExchange x) {
         String host = x.getRequestHeaders().getFirst("Host");
-        if (host != null && !host.isBlank()) {
+        if (host != null && !host.isBlank() && !host.contains("\r") && !host.contains("\n")) {
             return "http://" + host.trim();
         }
         try {
@@ -167,9 +180,9 @@ public class Main {
 
         Store.User me = current(x);
         if (me == null) throw new Fail(401, "Avval tizimga kiring");
-        boolean owner = me.role.equals("OWNER");
-        boolean teacher = me.role.equals("TEACHER");
-        boolean staff = owner || me.role.equals("ADMIN") || teacher;
+        boolean owner = "OWNER".equals(me.role);
+        boolean teacher = "TEACHER".equals(me.role);
+        boolean staff = owner || "ADMIN".equals(me.role) || teacher;
 
         boolean inExam;
         synchronized (db) { inExam = !staff && exam.active(db, me.id) != null; }
@@ -209,7 +222,7 @@ public class Main {
         }
 
         if (path.startsWith("/media/")) {
-            String file = path.substring(7);
+            String file = Paths.get(path.substring(7)).getFileName().toString();
             synchronized (db) {
                 boolean ok = file.equals(db.homeVideo) || db.lessons.values().stream()
                         .anyMatch(l -> file.equals(l.video));
@@ -419,6 +432,7 @@ public class Main {
                 } else if (path.equals("/api/exam/finish")) {
                     db.addAudit(me, "EXAM_FINISH", "Yakunlandi");
                 }
+                db.save();
             }
             ok(x);
             return;
@@ -458,6 +472,9 @@ public class Main {
                     case "/api/user/delete" -> {
                         if (teacher) throw new Fail(403, "O‘qituvchi akkaunt o‘chira olmaydi");
                         Store.User u = target(f, owner);
+                        if ("OWNER".equals(u.role)) {
+                            throw new Fail(403, "Owner akkauntini o‘chirish mumkin emas");
+                        }
                         db.users.remove(u.id);
                         sessions.values().removeIf(id -> id == u.id);
                         db.attendance.keySet().removeIf(k -> k.endsWith("|" + u.id));
@@ -537,6 +554,7 @@ public class Main {
                 }
             }
             db.save();
+            db.backupIfNeeded(10 * 60 * 1000L);
         }
         ok(x);
     }
@@ -584,9 +602,9 @@ public class Main {
     }
 
     static void state(HttpExchange x, Store.User me) throws Exception {
-        boolean owner = me.role.equals("OWNER");
-        boolean teacher = me.role.equals("TEACHER");
-        boolean staff = owner || me.role.equals("ADMIN") || teacher;
+        boolean owner = "OWNER".equals(me.role);
+        boolean teacher = "TEACHER".equals(me.role);
+        boolean staff = owner || "ADMIN".equals(me.role) || teacher;
 
         Map<String, Object> payload;
         synchronized (db) {
@@ -670,6 +688,21 @@ public class Main {
                 ));
             }
 
+            // 3000-4000 talaba bo'lganda ham davomatni tez hisoblash uchun [courseId|studentId] -> int[3] {total, present, absent}
+            Map<String, int[]> attStatsMap = new HashMap<>();
+            for (var entry : db.attendance.entrySet()) {
+                String[] p = entry.getKey().split("\\|");
+                if (p.length == 3) {
+                    String st = Store.normalizeAttendance(entry.getValue());
+                    if (st != null) {
+                        int[] arr = attStatsMap.computeIfAbsent(p[0] + "|" + p[2], k -> new int[3]);
+                        arr[0]++;
+                        if ("PRESENT".equals(st)) arr[1]++;
+                        else if ("ABSENT".equals(st)) arr[2]++;
+                    }
+                }
+            }
+
             int totalStudents = 0;
             int nbRiskCount = 0;
             int attTotal = 0;
@@ -683,21 +716,16 @@ public class Main {
                 totalStudents++;
                 boolean userHasNbRisk = false;
                 for (Integer cid : (u.courses != null ? u.courses : Set.<Integer>of())) {
-                    int cTot = 0, cAbs = 0, cPres = 0;
-                    for (var entry : db.attendance.entrySet()) {
-                        String[] p = entry.getKey().split("\\|");
-                        if (p.length == 3 && Integer.parseInt(p[0]) == cid && Integer.parseInt(p[2]) == u.id) {
-                            String st = Store.normalizeAttendance(entry.getValue());
-                            if (st != null) {
-                                cTot++;
-                                attTotal++;
-                                if ("PRESENT".equals(st)) { cPres++; attPresent++; }
-                                if ("ABSENT".equals(st)) { cAbs++; }
-                            }
+                    int[] arr = attStatsMap.get(cid + "|" + u.id);
+                    if (arr != null) {
+                        int cTot = arr[0];
+                        int cPres = arr[1];
+                        int cAbs = arr[2];
+                        attTotal += cTot;
+                        attPresent += cPres;
+                        if (cTot > 0 && (cAbs * 100.0 / cTot) >= 25.0) {
+                            userHasNbRisk = true;
                         }
-                    }
-                    if (cTot > 0 && (cAbs * 100.0 / cTot) >= 25.0) {
-                        userHasNbRisk = true;
                     }
                     Integer sc = u.scores != null ? u.scores.get(cid) : null;
                     if (sc != null) {
@@ -819,7 +847,10 @@ public class Main {
         String cleanName = Paths.get(rawName).getFileName().toString().replaceAll("[^a-zA-Z0-9._-]", "_");
         if (cleanName.isBlank()) cleanName = "file.bin";
         String stored = System.currentTimeMillis() + "_" + Store.randomText(6) + "_" + cleanName;
-        Path target = Store.UPLOADS.resolve(stored);
+        Path target = Store.UPLOADS.resolve(stored).normalize();
+        if (!target.startsWith(Store.UPLOADS.normalize())) {
+            throw new Fail(400, "Fayl nomi noto‘g‘ri");
+        }
         try (InputStream in = x.getRequestBody()) {
             Files.copy(in, target, StandardCopyOption.REPLACE_EXISTING);
         }
@@ -959,8 +990,11 @@ public class Main {
     }
 
     static void staticFile(HttpExchange x, String name, String mime) throws Exception {
-        Path p = Path.of("web").resolve(name).normalize();
-        if (!Files.exists(p)) throw new Fail(404, "Sahifa topilmadi");
+        Path webRoot = Path.of("web").normalize();
+        Path p = webRoot.resolve(Paths.get(name).getFileName().toString()).normalize();
+        if (!p.startsWith(webRoot) || !Files.exists(p) || !Files.isRegularFile(p)) {
+            throw new Fail(404, "Sahifa topilmadi");
+        }
         send(x, 200, mime, Files.readAllBytes(p));
     }
 
@@ -981,7 +1015,10 @@ public class Main {
     static void delete(String file) {
         if (file == null || file.isBlank()) return;
         try {
-            Files.deleteIfExists(Store.UPLOADS.resolve(Paths.get(file).getFileName().toString()));
+            Path p = Store.UPLOADS.resolve(Paths.get(file).getFileName().toString()).normalize();
+            if (p.startsWith(Store.UPLOADS.normalize())) {
+                Files.deleteIfExists(p);
+            }
         } catch (IOException ignored) { }
     }
 

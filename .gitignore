@@ -10,3 +10,15 @@ backups/
 **/CACHED
 **/resolve
 **/transferring
+data/
+backups/
+*.class
+out/
+data/
+backups/
+*.class
+out/
+data/
+backups/
+*.class
+out/
