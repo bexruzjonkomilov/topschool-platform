@@ -1,49 +1,48 @@
 import java.io.*;
 import java.nio.file.*;
+import java.time.LocalDate;
 import java.util.*;
 
 /** Imtihon savollari, test urinishlari va natijalarni boshqaradi. */
 public class Exam implements Serializable {
-    private static final long serialVersionUID = 1L;
+    private static final long serialVersionUID = 2L;
     static final Path FILE = Store.DIR.resolve("exam.bin");
     static final int DURATION_SEC = 20 * 60;
 
     public static class Question implements Serializable {
-        private static final long serialVersionUID = 1L;
+        private static final long serialVersionUID = 2L;
         int id, course, correct;
         String text;
-        List<String> options = new ArrayList<>();
+        String[] options = new String[0];
     }
 
     public static class Attempt implements Serializable {
-        private static final long serialVersionUID = 1L;
+        private static final long serialVersionUID = 2L;
         int id, course, user, leaves;
         long startedAt;
         boolean done;
         Integer score;
-        List<Integer> questionIds = new ArrayList<>();
+        int[] questionIds = new int[0];
         Map<Integer, Integer> answers = new HashMap<>();
     }
 
     int nextId = 1;
-    final List<Question> questions = new ArrayList<>();
-    final List<Attempt> attempts = new ArrayList<>();
+    Question[] questions = new Question[0];
+    Attempt[] attempts = new Attempt[0];
 
     static Exam load() throws Exception {
         Files.createDirectories(Store.DIR);
         if (Files.exists(FILE)) {
             try (var in = new ObjectInputStream(Files.newInputStream(FILE))) {
                 Exam e = (Exam) in.readObject();
-                if (e.questions != null) {
-                    for (Question q : e.questions) {
-                        if (q.options == null) q.options = new ArrayList<>();
-                    }
+                if (e.questions == null) e.questions = new Question[0];
+                for (Question q : e.questions) {
+                    if (q.options == null) q.options = new String[0];
                 }
-                if (e.attempts != null) {
-                    for (Attempt a : e.attempts) {
-                        if (a.questionIds == null) a.questionIds = new ArrayList<>();
-                        if (a.answers == null) a.answers = new HashMap<>();
-                    }
+                if (e.attempts == null) e.attempts = new Attempt[0];
+                for (Attempt a : e.attempts) {
+                    if (a.questionIds == null) a.questionIds = new int[0];
+                    if (a.answers == null) a.answers = new HashMap<>();
                 }
                 return e;
             }
@@ -59,29 +58,100 @@ public class Exam implements Serializable {
         Files.move(tmp, FILE, StandardCopyOption.REPLACE_EXISTING);
     }
 
+    private void addQuestion(Question q) {
+        Question[] next = Arrays.copyOf(questions, questions.length + 1);
+        next[questions.length] = q;
+        questions = next;
+    }
+
+    private void removeQuestionById(int id) {
+        int count = 0;
+        for (Question q : questions) {
+            if (q.id != id) count++;
+        }
+        Question[] next = new Question[count];
+        int idx = 0;
+        for (Question q : questions) {
+            if (q.id != id) next[idx++] = q;
+        }
+        questions = next;
+    }
+
+    private void addAttempt(Attempt a) {
+        Attempt[] next = Arrays.copyOf(attempts, attempts.length + 1);
+        next[attempts.length] = a;
+        attempts = next;
+    }
+
+    private void removeAttempts(int userId, int courseId) {
+        int count = 0;
+        for (Attempt a : attempts) {
+            if (!(a.user == userId && a.course == courseId)) count++;
+        }
+        Attempt[] next = new Attempt[count];
+        int idx = 0;
+        for (Attempt a : attempts) {
+            if (!(a.user == userId && a.course == courseId)) next[idx++] = a;
+        }
+        attempts = next;
+    }
+
+    private Question findQuestion(int id) {
+        for (Question q : questions) {
+            if (q.id == id) return q;
+        }
+        return null;
+    }
+
+    private static boolean hasId(int[] arr, int id) {
+        if (arr == null) return false;
+        for (int v : arr) {
+            if (v == id) return true;
+        }
+        return false;
+    }
+
     void generateForCourse(Store db, int courseId) throws IOException {
-        boolean exists = questions.stream().anyMatch(q -> q.course == courseId);
-        if (exists) return;
+        for (Question q : questions) {
+            if (q.course == courseId) return;
+        }
         Store.Course c = db.courses.get(courseId);
         if (c == null) return;
-        List<Store.Lesson> courseLessons = db.lessons.values().stream()
-                .filter(l -> l.courseId == courseId)
-                .toList();
-        if (courseLessons.isEmpty()) return;
 
-        for (Store.Lesson l : courseLessons) {
-            Question q = new Question();
-            q.id = nextId++;
-            q.course = courseId;
-            q.text = "\"" + l.title + "\" darsi bo‘yicha asosiy maqsad nimadan iborat?";
-            q.options = List.of(
+        int lessonCount = 0;
+        for (Store.Lesson l : db.lessons.values()) {
+            if (l.courseId == courseId) lessonCount++;
+        }
+        if (lessonCount == 0) return;
+
+        for (Store.Lesson l : db.lessons.values()) {
+            if (l.courseId != courseId) continue;
+
+            Question q1 = new Question();
+            q1.id = nextId++;
+            q1.course = courseId;
+            q1.text = "\"" + l.title + "\" darsi bo‘yicha asosiy maqsad nimadan iborat?";
+            q1.options = new String[]{
                     "Mavzuni amaliy qo‘llash va asosiy tamoyillarni o‘zlashtirish",
                     "Faqat nazariy ta’rifni yod olish",
                     "Darsni o‘tkazib yuborish",
                     "Hech biri to‘g‘ri emas"
-            );
-            q.correct = 0;
-            questions.add(q);
+            };
+            q1.correct = 0;
+            addQuestion(q1);
+
+            Question q2 = new Question();
+            q2.id = nextId++;
+            q2.course = courseId;
+            q2.text = "\"" + l.title + "\" darsidagi bilimlarni mustahkamlashning eng samarali usuli qaysi?";
+            q2.options = new String[]{
+                    "Amaliy vazifa bajarish va xatolarni tahlil qilish",
+                    "Faqat videoni oxirigacha o‘tkazib yuborish",
+                    "Testni taxmin bilan belgilash",
+                    "Keyingi darsga o‘tmaslik"
+            };
+            q2.correct = 0;
+            addQuestion(q2);
         }
         save();
     }
@@ -109,12 +179,12 @@ public class Exam implements Serializable {
     private void finishAttempt(Store db, Attempt a) {
         if (a.done) return;
         a.done = true;
-        List<Question> qs = questions.stream()
-                .filter(q -> a.questionIds.contains(q.id))
-                .toList();
-        int total = qs.size();
+        int total = 0;
         int right = 0;
-        for (Question q : qs) {
+        for (int qid : a.questionIds) {
+            Question q = findQuestion(qid);
+            if (q == null) continue;
+            total++;
             Integer chosen = a.answers.get(q.id);
             if (chosen != null && chosen == q.correct) {
                 right++;
@@ -128,7 +198,11 @@ public class Exam implements Serializable {
             if (u.scores == null) u.scores = new HashMap<>();
             if (u.scoreDates == null) u.scoreDates = new HashMap<>();
             u.scores.put(a.course, score);
-            u.scoreDates.put(a.course, java.time.LocalDate.now().toString());
+            u.scoreDates.put(a.course, LocalDate.now().toString());
+            if (score >= 85 && a.leaves == 0) {
+                Store.Course c = db.courses.get(a.course);
+                db.addCoinTx(u, 15, "PENDING", "Imtihon yuqori natija (" + score + "%): " + (c != null ? c.title : "Kurs"));
+            }
         }
     }
 
@@ -139,16 +213,21 @@ public class Exam implements Serializable {
         if (act != null && !staff) {
             long elapsedSec = Math.max(0L, (System.currentTimeMillis() - act.startedAt) / 1000L);
             long leftSec = Math.max(0L, DURATION_SEC - elapsedSec);
-            List<Map<String, Object>> qList = new ArrayList<>();
-            for (Integer qid : act.questionIds) {
-                Question q = questions.stream().filter(x -> x.id == qid).findFirst().orElse(null);
+            int validCount = 0;
+            for (int qid : act.questionIds) {
+                if (findQuestion(qid) != null) validCount++;
+            }
+            var qArr = new Map<?, ?>[validCount];
+            int idx = 0;
+            for (int qid : act.questionIds) {
+                Question q = findQuestion(qid);
                 if (q != null) {
-                    qList.add(Json.obj(
+                    qArr[idx++] = Json.obj(
                             "id", q.id,
                             "text", q.text,
                             "options", q.options,
                             "chosen", act.answers.get(q.id)
-                    ));
+                    );
                 }
             }
             activeMap = Json.obj(
@@ -156,51 +235,82 @@ public class Exam implements Serializable {
                     "course", act.course,
                     "left", leftSec,
                     "leaves", act.leaves,
-                    "questions", qList
+                    "questions", qArr
             );
         }
 
         Set<Integer> doneLessons = (me.completedLessons != null) ? me.completedLessons : Set.of();
-        List<Map<String, Object>> courseViews = new ArrayList<>();
+        int cCount = 0;
+        for (Integer cid : me.courses) {
+            if (db.courses.get(cid) != null) cCount++;
+        }
+        var courseArr = new Map<?, ?>[cCount];
+        int cIdx = 0;
         for (Integer cid : me.courses) {
             Store.Course c = db.courses.get(cid);
             if (c == null) continue;
-            int qCount = (int) questions.stream().filter(q -> q.course == cid).count();
-            int totalLessons = (int) db.lessons.values().stream().filter(l -> l.courseId == cid).count();
-            int completedCount = (int) db.lessons.values().stream()
-                    .filter(l -> l.courseId == cid && doneLessons.contains(l.id)).count();
+            int qCount = 0;
+            for (Question q : questions) {
+                if (q.course == cid) qCount++;
+            }
+            int totalLessons = 0;
+            int completedCount = 0;
+            for (Store.Lesson l : db.lessons.values()) {
+                if (l.courseId == cid) {
+                    totalLessons++;
+                    if (doneLessons.contains(l.id)) completedCount++;
+                }
+            }
             boolean lessonsCompleted = totalLessons > 0 && completedCount >= totalLessons;
-            boolean taken = attempts.stream().anyMatch(a -> a.user == me.id && a.course == cid && a.done);
-            courseViews.add(Json.obj(
+            boolean taken = false;
+            for (Attempt a : attempts) {
+                if (a.user == me.id && a.course == cid && a.done) {
+                    taken = true;
+                    break;
+                }
+            }
+            courseArr[cIdx++] = Json.obj(
                     "course", cid,
                     "count", qCount,
                     "totalLessons", totalLessons,
                     "completedLessons", completedCount,
                     "lessonsCompleted", lessonsCompleted,
                     "taken", taken
-            ));
+            );
         }
 
-        List<Map<String, Object>> allQuestions = staff ? questions.stream().map(q -> Json.obj(
-                "id", q.id,
-                "course", q.course,
-                "text", q.text,
-                "options", q.options,
-                "correct", q.correct
-        )).toList() : List.of();
+        var allQuestions = staff ? new Map<?, ?>[questions.length] : new Map<?, ?>[0];
+        if (staff) {
+            for (int i = 0; i < questions.length; i++) {
+                Question q = questions[i];
+                allQuestions[i] = Json.obj(
+                        "id", q.id,
+                        "course", q.course,
+                        "text", q.text,
+                        "options", q.options,
+                        "correct", q.correct
+                );
+            }
+        }
 
-        List<Map<String, Object>> allAttempts = staff ? attempts.stream().map(a -> Json.obj(
-                "id", a.id,
-                "course", a.course,
-                "user", a.user,
-                "done", a.done,
-                "score", a.score,
-                "leaves", a.leaves
-        )).toList() : List.of();
+        var allAttempts = staff ? new Map<?, ?>[attempts.length] : new Map<?, ?>[0];
+        if (staff) {
+            for (int i = 0; i < attempts.length; i++) {
+                Attempt a = attempts[i];
+                allAttempts[i] = Json.obj(
+                        "id", a.id,
+                        "course", a.course,
+                        "user", a.user,
+                        "done", a.done,
+                        "score", a.score,
+                        "leaves", a.leaves
+                );
+            }
+        }
 
         return Json.obj(
                 "active", activeMap,
-                "courses", courseViews,
+                "courses", courseArr,
                 "questions", allQuestions,
                 "attempts", allAttempts
         );
@@ -210,28 +320,45 @@ public class Exam implements Serializable {
         if (!db.courses.containsKey(courseId)) {
             throw new Main.Fail(404, "Kurs topilmadi");
         }
-        boolean alreadyDone = attempts.stream()
-                .anyMatch(a -> a.user == me.id && a.course == courseId && a.done);
-        if (alreadyDone) {
-            throw new Main.Fail(400, "Imtihon faqat bir marta topshiriladi");
+        for (Attempt a : attempts) {
+            if (a.user == me.id && a.course == courseId && a.done) {
+                throw new Main.Fail(400, "Imtihon faqat bir marta topshiriladi");
+            }
         }
         Attempt existing = active(db, me.id);
         if (existing != null) {
             return;
         }
-        List<Question> pool = questions.stream().filter(q -> q.course == courseId).toList();
-        if (pool.isEmpty()) {
+        int poolLen = 0;
+        for (Question q : questions) {
+            if (q.course == courseId) poolLen++;
+        }
+        if (poolLen == 0) {
             throw new Main.Fail(400, "Bu kurs uchun imtihon yo‘q");
         }
+        Question[] pool = new Question[poolLen];
+        int pIdx = 0;
+        for (Question q : questions) {
+            if (q.course == courseId) pool[pIdx++] = q;
+        }
+        Random rnd = new Random();
+        for (int i = pool.length - 1; i > 0; i--) {
+            int j = rnd.nextInt(i + 1);
+            Question tmp = pool[i];
+            pool[i] = pool[j];
+            pool[j] = tmp;
+        }
+        int limit = Math.min(pool.length, 25);
         Attempt a = new Attempt();
         a.id = nextId++;
         a.course = courseId;
         a.user = me.id;
         a.startedAt = System.currentTimeMillis();
-        for (Question q : pool) {
-            a.questionIds.add(q.id);
+        a.questionIds = new int[limit];
+        for (int i = 0; i < limit; i++) {
+            a.questionIds[i] = pool[i].id;
         }
-        attempts.add(a);
+        addAttempt(a);
         save();
     }
 
@@ -254,20 +381,20 @@ public class Exam implements Serializable {
                     q.id = nextId++;
                     q.course = course;
                     q.text = text;
-                    q.options = List.of(o0, o1, o2, o3);
+                    q.options = new String[]{o0, o1, o2, o3};
                     q.correct = correct;
-                    questions.add(q);
+                    addQuestion(q);
                     save();
                 }
                 case "/api/exam/delete" -> {
                     int id = Main.num(f, "id");
-                    questions.removeIf(q -> q.id == id);
+                    removeQuestionById(id);
                     save();
                 }
                 case "/api/exam/reset" -> {
                     int userId = Main.num(f, "user");
                     int courseId = Main.num(f, "course");
-                    attempts.removeIf(a -> a.user == userId && a.course == courseId);
+                    removeAttempts(userId, courseId);
                     Store.User u = db.users.get(userId);
                     if (u != null && u.scores != null) {
                         u.scores.remove(courseId);
@@ -285,7 +412,7 @@ public class Exam implements Serializable {
                     if (a == null) throw new Main.Fail(400, "Imtihon yakunlangan");
                     int qId = Main.num(f, "question");
                     int choice = Main.num(f, "choice");
-                    if (a.questionIds.stream().noneMatch(x -> x == qId)) {
+                    if (!hasId(a.questionIds, qId)) {
                         throw new Main.Fail(400, "Savol topilmadi");
                     }
                     a.answers.put(qId, choice);
