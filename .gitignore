@@ -16,3 +16,8 @@ resolve
 transferring
 data/
 .env
+data/
+.env
+out/
+backups/
+*.class
