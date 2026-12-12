@@ -11,7 +11,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class Ai {
-    static final String[] MODELS = {"gemini-2.5-flash", "gemini-2.5-flash-lite"};
+    static final String[] MODELS = {"gemini-3.5-flash-lite", "gemini-3.5-flash"};
     static final String API_BASE = "https://generativelanguage.googleapis.com/v1beta/models/";
     private static final HttpClient CLIENT = HttpClient.newBuilder()
             .version(HttpClient.Version.HTTP_1_1)
