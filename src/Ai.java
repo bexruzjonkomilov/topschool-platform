@@ -6,20 +6,16 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.time.LocalDate;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class Ai {
-    static final String[] MODELS = {"gemini-3.8-flash"};
+    static final String[] MODELS = {"gemini-2.5-flash", "gemini-2.5-flash-lite"};
     static final String API_BASE = "https://generativelanguage.googleapis.com/v1beta/models/";
-    static final int DAILY_LIMIT = 30;
-    private static final Map<String, Integer> used = new HashMap<>();
     private static final HttpClient CLIENT = HttpClient.newBuilder()
             .version(HttpClient.Version.HTTP_1_1)
-            .connectTimeout(Duration.ofSeconds(8))
+            .connectTimeout(Duration.ofSeconds(10))
             .build();
 
     static String ask(Store.User me, String lessons, Map<String, String> f) throws Exception {
@@ -36,42 +32,33 @@ public class Ai {
         if (question.isEmpty()) {
             throw new Main.Fail(400, "Savol matni bo‘sh bo‘lishi mumkin emas");
         }
-        if (question.length() > 2000) {
+        if (question.length() > 4000) {
             throw new Main.Fail(400, "Savol juda uzun");
         }
 
-        synchronized (used) {
-            if ("STUDENT".equals(me.role) && used.merge(me.id + "|" + LocalDate.now(), 1, Integer::sum) > DAILY_LIMIT) {
-                throw new Main.Fail(429, "Bugungi savollar limiti tugadi");
-            }
-        }
-
-        String system = "Sen Top School Academy o‘quv yordamchisisan. Faqat matn ko‘rinishida, "
-                + "o‘zbek tilida sodda, aniq va tushunarli javob ber. "
-                + "Faqat o‘quv yo‘nalishlariga oid savollarga javob ber: SMM, Targetolog, Moliyaviy tushuncha, "
-                + "Buxgalteriya, Kompyuter savodxonligi, Sun'iy intellekt, Grafik dizaynerlik, "
-                + "Maqola va tezis yozish, Sotuv strategiyalari va Trading. "
-                + "Ishonching komil bo‘lmasa, buni ochiq ayt va o‘qituvchidan so‘rashni tavsiya qil; "
-                + "hech narsani o‘ylab topma. Student imtihon yoki test savolini yechib berishni so‘rasa, "
-                + "tayyor javobni aytma, mavzuni tushuntir.\n"
+        String system = "Sen Top School Academy o‘quv yordamchisisan. "
+                + "O‘quvchiga istalgan vaqtda, aniq, xatosiz, tushunarli va o‘zbek tilida tezkor javob ber. "
+                + "Zarur bo‘lganda internetdagi dolzarb va tekshirilgan ma'lumotlardan foydalan. "
+                + "Agar o‘quvchi murakkab mavzu yoki masala so‘rasa, avval sodda qilib tushuntir va aniq xulosa ber.\n"
                 + "Studentning darslari:\n" + cut(lessons, 2000);
 
         StringBuilder conv = new StringBuilder();
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 6; i++) {
             String q = f.get("q" + i);
             String a = f.get("a" + i);
             if (q == null || a == null || q.isBlank() || a.isBlank()) {
                 continue;
             }
-            conv.append("{\"role\":\"user\",\"parts\":[{\"text\":").append(Json.write(cut(q, 800))).append("}]},");
-            conv.append("{\"role\":\"model\",\"parts\":[{\"text\":").append(Json.write(cut(a, 1200))).append("}]},");
+            conv.append("{\"role\":\"user\",\"parts\":[{\"text\":").append(Json.write(cut(q, 1000))).append("}]},");
+            conv.append("{\"role\":\"model\",\"parts\":[{\"text\":").append(Json.write(cut(a, 1500))).append("}]},");
         }
         conv.append("{\"role\":\"user\",\"parts\":[{\"text\":").append(Json.write(question)).append("}]}");
 
         String payload = "{"
                 + "\"system_instruction\":{\"parts\":[{\"text\":" + Json.write(system) + "}]},"
                 + "\"contents\":[" + conv + "],"
-                + "\"generationConfig\":{\"temperature\":0.3,\"maxOutputTokens\":700}"
+                + "\"tools\":[{\"google_search\":{}}],"
+                + "\"generationConfig\":{\"temperature\":0.3,\"maxOutputTokens\":2048}"
                 + "}";
 
         int lastStatus = 502;
@@ -80,12 +67,12 @@ public class Ai {
         for (String model : MODELS) {
             String url = API_BASE + model + ":generateContent?key=" + apiKey;
             HttpRequest request = HttpRequest.newBuilder(URI.create(url))
-                    .timeout(Duration.ofSeconds(10))
+                    .timeout(Duration.ofSeconds(25))
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(payload))
                     .build();
 
-            int attempts = 6;
+            int attempts = 2;
             for (int attempt = 1; attempt <= attempts; attempt++) {
                 HttpResponse<String> r;
                 try {
@@ -95,7 +82,7 @@ public class Ai {
                     String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
                     System.out.println("AI aloqa xatosi [" + model + ", " + attempt + "-urinish]: " + msg);
                     if (attempt < attempts) {
-                        sleepMs(1000L);
+                        sleepMs(400L);
                         continue;
                     }
                     break;
@@ -111,19 +98,19 @@ public class Ai {
 
                 if (r.statusCode() == 503 || r.statusCode() == 429 || r.statusCode() >= 500) {
                     if (attempt < attempts) {
-                        sleepMs(1200L);
+                        sleepMs(500L);
                         continue;
                     }
                     break;
                 }
-                throw new Main.Fail(502, "AI javob bermadi (xato " + r.statusCode() + ")");
+                break;
             }
         }
 
         if (networkIssue) {
-            throw new Main.Fail(502, "Gemini server javobi kechikdi (yuklama yuqori). Birozdan keyin qayta yuboring");
+            throw new Main.Fail(502, "Internet yoki Gemini serverga ulanishda vaqtinchalik kechikish bo‘ldi. Qayta yuboring.");
         }
-        throw new Main.Fail(502, "Gemini vaqtincha band, birozdan keyin qayta urinib ko‘ring (xato " + lastStatus + ")");
+        throw new Main.Fail(502, "AI vaqtincha javob bermadi (xato " + lastStatus + "). Kalit yoki kvotani tekshiring.");
     }
 
     private static void sleepMs(long ms) {

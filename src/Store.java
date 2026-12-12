@@ -454,10 +454,26 @@ public class Store implements Serializable {
         }
     }
 
+    private static void syncSeedUploads() {
+        Path seedUploads = Path.of("seed-data", "uploads");
+        if (!Files.isDirectory(seedUploads)) return;
+        try (var stream = Files.list(seedUploads)) {
+            stream.filter(Files::isRegularFile).forEach(src -> {
+                Path dst = UPLOADS.resolve(src.getFileName());
+                try {
+                    if (!Files.exists(dst) || Files.size(dst) == 0L) {
+                        Files.copy(src, dst, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    }
+                } catch (IOException ignored) { }
+            });
+        } catch (IOException ignored) { }
+    }
+
     static Store load() throws Exception {
         Class.forName("org.postgresql.Driver");
         Files.createDirectories(DIR);
         Files.createDirectories(UPLOADS);
+        syncSeedUploads();
         try { Files.createDirectories(BACKUPS); } catch (IOException ignored) { }
 
         Store s = new Store();
