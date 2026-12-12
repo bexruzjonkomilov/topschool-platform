@@ -507,6 +507,19 @@ public class Store implements Serializable {
                     Course course = s.addCourse(item[1], item[0]);
                     course.certCode = item[2];
                 }
+                for (Course course : s.courses.values()) {
+                    for (int idx = 1; idx <= 3; idx++) {
+                        Lesson l = new Lesson();
+                        l.id = s.nextId++;
+                        l.courseId = course.id;
+                        l.title = course.title + " — " + idx + "-dars";
+                        l.text = course.title + " yo‘nalishi bo‘yicha " + idx + "-mavzu asosiy tushunchalari va amaliy ko‘rsatmalari.";
+                        l.video = "";
+                        l.checkQuestion = course.title + " bo‘yicha " + idx + "-darsda nima o‘rganildi?";
+                        l.checkAnswer = "Asosiy tushunchalar va amaliyot";
+                        s.lessons.put(l.id, l);
+                    }
+                }
                 if (s.findLogin("owner") == null) {
                     s.addUser("owner", "Platforma egasi", "OWNER", OWNER_PAROL);
                 }
