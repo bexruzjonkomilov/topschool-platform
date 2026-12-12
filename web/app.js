@@ -506,74 +506,7 @@ const screens = {
     const courseTasks = (S.assignments || []).filter(a => a.course === courseId);
     const doneCount = list.filter(l => l.completed).length;
 
-    return `<button class="ghost" data-go="home">← Orqaga</button><h2>${c.icon} ${esc(c.title)}</h2>
-    ${!staff() && list.length ? `<div class="card"><div class="row"><b>Darslar ketma-ketligi</b><span>${doneCount} / ${list.length}</span></div><br><progress max="${list.length}" value="${doneCount}"></progress>
-      <p class="muted" style="margin-top:8px">${doneCount >= list.length ? '✅ Barcha darslar tugatilgan! «Imtihon» bo‘limida yakuniy testni topshiring.' : '🔒 Keyingi darslar avvalgi dars tugatilgach ketma-ket ochiladi.'}</p></div>` : ''}
-    ${staff() ? `<details class="card"><summary>➕ Yangi darslik joylash</summary><form class="upload" data-kind="lesson">
-      <input name="title" placeholder="Dars mavzusi" required><textarea name="text" rows="4" maxlength="1500" placeholder="Qisqacha tushuncha"></textarea>
-      <input type="file" name="file" accept="video/*" required><button class="wide">Joylash</button><progress max="1" value="0" hidden></progress></form></details>` : ''}
-    ${list.map((l, i) => {
-      const unlocked = isLessonUnlocked(courseId, i, list);
-      if (!unlocked) {
-        return `<div class="card locked"><b>🔒 ${i + 1}. ${esc(l.title)}</b><p class="muted" style="margin-top:6px">Avval ${i}-darsni tugating — tizim ketma-ket qulfni ochadi.</p></div>`;
-      }
-      return `<div class="card">${player(l.video)}<h2>${i + 1}. ${esc(l.title)}</h2>
-      <p class="muted" style="white-space:pre-wrap">${esc(l.text)}</p>
-      <div class="tools" style="margin-top:12px">
-        ${!staff() ? (l.completed ? '<button class="ghost on" disabled>✓ Tugatilgan</button>' : `<button class="ghost" data-complete-lesson="${l.id}">✓ Darsni tugatdim</button>`) : ''}
-        ${staff() ? `<button class="ghost" data-del-lesson="${l.id}">🗑 O‘chirish</button>` : ''}
-      </div></div>`;
-    }).join('') || '<div class="card muted">Hozircha darslar yo‘q.</div>'}
-
-    <h2>📌 Amaliy vazifalar</h2>
-    ${staff() ? `<form class="card" data-api="/api/assignment/add">
-      <b>Yangi amaliy vazifa qo‘shish</b><br><br>
-      <input type="hidden" name="course" value="${courseId}">
-      <input name="title" placeholder="Vazifa nomi" required>
-      <textarea name="description" rows="3" placeholder="Vazifa sharti va talablari" required></textarea>
-      <input type="date" name="dueDate">
-      <input type="number" name="earlyBonusCoins" min="0" max="50" value="10" placeholder="Vaqtida oldin topshirish Coin bonusi">
-      <button class="wide">Vazifa yaratish</button>
-    </form>` : ''}
-    ${courseTasks.map(a => {
-      const mySub = (S.submissions || []).find(sub => sub.assignment === a.id && sub.student === S.me.id);
-      const taskSubs = (S.submissions || []).filter(sub => sub.assignment === a.id);
-      return `<div class="card">
-        <div class="row"><b>${esc(a.title)}</b><small class="muted">${a.dueDate ? 'Muddat: ' + esc(a.dueDate) : ''} · 🪙 +${a.earlyBonusCoins ?? 10} bonus</small></div>
-        <p class="muted" style="white-space:pre-wrap;margin-top:8px">${esc(a.description)}</p>
-        ${staff() ? `<button class="ghost" data-del-task="${a.id}" style="margin-top:8px">🗑 Vazifani o‘chirish</button>` : ''}
-        ${!staff() ? `<form data-api="/api/assignment/submit" style="margin-top:12px">
-          <input type="hidden" name="assignment" value="${a.id}">
-          <textarea name="answer" rows="2" placeholder="Javobingiz yoki bajarilgan ish izohi" required>${esc(mySub?.answer ?? '')}</textarea>
-          <input name="link" placeholder="Havola (ixtiyoriy)" value="${esc(mySub?.link ?? '')}">
-          <button class="ghost">${mySub ? 'Javobni yangilash' : 'Vazifani topshirish'}</button>
-          ${mySub?.grade !== null && mySub?.grade !== undefined ? `<p style="margin-top:8px"><b>Baho: ${mySub.grade}/100</b> ${mySub.feedback ? '· ' + esc(mySub.feedback) : ''}</p>` : (mySub ? '<p class="muted" style="margin-top:8px">⏳ Tekshirilmoqda</p>' : '')}
-        </form>` : ''}
-        ${staff() && taskSubs.length ? `<div style="border-top:1px solid var(--line);margin-top:12px;padding-top:10px">
-          <b>Topshirilgan ishlar (${taskSubs.length})</b>
-          ${taskSubs.map(sub => {
-        const stUser = S.users.find(u => u.id === sub.student);
-        return `<form class="card" data-api="/api/assignment/review" style="margin-top:8px">
-              <b>${esc(stUser?.name ?? 'Student')}</b> <small class="muted">(${esc(sub.updatedAt ?? '')})</small>
-              <p style="margin:6px 0">${esc(sub.answer)}</p>
-              ${sub.link ? `<p><a href="${esc(sub.link)}" target="_blank" rel="noopener">${esc(sub.link)}</a></p>` : ''}
-              <input type="hidden" name="assignment" value="${a.id}">
-              <input type="hidden" name="student" value="${sub.student}">
-              <div class="tools">
-                <input type="number" name="grade" min="0" max="100" placeholder="Baho (0-100)" value="${sub.grade ?? ''}" required style="margin:0">
-                <input name="feedback" placeholder="Izoh" value="${esc(sub.feedback ?? '')}" style="margin:0">
-                <button class="ghost">Baholash</button>
-              </div>
-            </form>`;
-      }).join('')}
-        </div>` : ''}
-      </div>`;
-    }).join('') || '<div class="card muted">Bu yo‘nalishda hali vazifalar yo‘q.</div>'}`;
-  },
-  coins() {
-    const rate = S.coinRateUzs ?? 1000;
-    const maxDisc = S.maxDiscountPct ?? 25;
-    const txs = (S.coinTxs || []).filter(t => staff() || t.userId === S.me.id);
+    return `<button class="ghost" data-go="home"xf() || t.userId === S.me.id);
     const news = Object.values(S.newsItems || {});
     const alerts = (S.parentAlerts || []).filter(pa => staff() || pa.studentId === S.me.id);
 

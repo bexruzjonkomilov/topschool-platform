@@ -19,6 +19,7 @@ public class Exam implements Serializable {
     public static class Attempt implements Serializable {
         private static final long serialVersionUID = 2L;
         int id, course, user, leaves;
+        String type = "FINAL";   // LESSON, MOCK, MID, FINAL
         long startedAt;
         boolean done;
         Integer score;
@@ -43,6 +44,7 @@ public class Exam implements Serializable {
                 for (Attempt a : e.attempts) {
                     if (a.questionIds == null) a.questionIds = new int[0];
                     if (a.answers == null) a.answers = new HashMap<>();
+                    if (a.type == null || a.type.isBlank()) a.type = "FINAL";
                 }
                 return e;
             }
@@ -195,13 +197,16 @@ public class Exam implements Serializable {
 
         Store.User u = db.users.get(a.user);
         if (u != null) {
-            if (u.scores == null) u.scores = new HashMap<>();
-            if (u.scoreDates == null) u.scoreDates = new HashMap<>();
-            u.scores.put(a.course, score);
-            u.scoreDates.put(a.course, LocalDate.now().toString());
-            if (score >= 85 && a.leaves == 0) {
-                Store.Course c = db.courses.get(a.course);
-                db.addCoinTx(u, 15, "PENDING", "Imtihon yuqori natija (" + score + "%): " + (c != null ? c.title : "Kurs"));
+            // Faqat FINAL imtihon balli sertifikat uchun saqlanadi
+            if ("FINAL".equals(a.type)) {
+                if (u.scores == null) u.scores = new HashMap<>();
+                if (u.scoreDates == null) u.scoreDates = new HashMap<>();
+                u.scores.put(a.course, score);
+                u.scoreDates.put(a.course, LocalDate.now().toString());
+                if (score >= 85 && a.leaves == 0) {
+                    Store.Course c = db.courses.get(a.course);
+                    db.addCoinTx(u, 15, "PENDING", "Yakuniy imtihon yuqori natija (" + score + "%): " + (c != null ? c.title : "Kurs"));
+                }
             }
         }
     }
@@ -316,19 +321,27 @@ public class Exam implements Serializable {
         );
     }
 
-    private void start(Store db, Store.User me, int courseId) throws IOException {
+    private void start(Store db, Store.User me, int courseId, String type) throws IOException {
         if (!db.courses.containsKey(courseId)) {
             throw new Main.Fail(404, "Kurs topilmadi");
         }
-        for (Attempt a : attempts) {
-            if (a.user == me.id && a.course == courseId && a.done) {
-                throw new Main.Fail(400, "Imtihon faqat bir marta topshiriladi");
+        if (type == null || type.isBlank()) type = "FINAL";
+        type = type.toUpperCase();
+
+        // FINAL faqat bir marta topshiriladi
+        if ("FINAL".equals(type)) {
+            for (Attempt a : attempts) {
+                if (a.user == me.id && a.course == courseId && a.done && "FINAL".equals(a.type)) {
+                    throw new Main.Fail(400, "Yakuniy imtihon faqat bir marta topshiriladi");
+                }
             }
         }
+
         Attempt existing = active(db, me.id);
         if (existing != null) {
             return;
         }
+
         int poolLen = 0;
         for (Question q : questions) {
             if (q.course == courseId) poolLen++;
@@ -336,6 +349,7 @@ public class Exam implements Serializable {
         if (poolLen == 0) {
             throw new Main.Fail(400, "Bu kurs uchun imtihon yo‘q");
         }
+
         Question[] pool = new Question[poolLen];
         int pIdx = 0;
         for (Question q : questions) {
@@ -348,11 +362,29 @@ public class Exam implements Serializable {
             pool[i] = pool[j];
             pool[j] = tmp;
         }
-        int limit = Math.min(pool.length, 25);
+
+        // Savollar soni type bo‘yicha
+        int wanted;
+        switch (type) {
+            case "LESSON":
+            case "MOCK":
+                wanted = 10;
+                break;
+            case "MID":
+                wanted = 25;
+                break;
+            case "FINAL":
+            default:
+                wanted = 30;
+                break;
+        }
+        int limit = Math.min(pool.length, wanted);
+
         Attempt a = new Attempt();
         a.id = nextId++;
         a.course = courseId;
         a.user = me.id;
+        a.type = type;
         a.startedAt = System.currentTimeMillis();
         a.questionIds = new int[limit];
         for (int i = 0; i < limit; i++) {
@@ -406,7 +438,10 @@ public class Exam implements Serializable {
             }
         } else {
             switch (path) {
-                case "/api/exam/start" -> start(db, me, Main.num(f, "course"));
+                case "/api/exam/start" -> {
+                    String type = f.getOrDefault("type", "FINAL");
+                    start(db, me, Main.num(f, "course"), type);
+                }
                 case "/api/exam/answer" -> {
                     Attempt a = active(db, me.id);
                     if (a == null) throw new Main.Fail(400, "Imtihon yakunlangan");

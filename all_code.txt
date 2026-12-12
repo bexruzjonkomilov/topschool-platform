@@ -1,0 +1,3405 @@
+==================== src/Ai.java ====================
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class Ai {
+    static final String[] MODELS = {"gemini-3.5-flash-lite", "gemini-3.5-flash"};
+    static final String API_BASE = "https://generativelanguage.googleapis.com/v1beta/models/";
+    private static final HttpClient CLIENT = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
+            .connectTimeout(Duration.ofSeconds(10))
+            .build();
+
+    static String ask(Store.User me, String lessons, Map<String, String> f) throws Exception {
+        String apiKey = "";
+        Path keyFile = Store.DIR.resolve("ai-key.txt");
+        if (Files.exists(keyFile)) {
+            apiKey = Files.readString(keyFile).trim();
+        }
+        if (apiKey.isEmpty()) {
+            String envKey = System.getenv("GEMINI_API_KEY");
+            if (envKey != null) {
+                apiKey = envKey.trim();
+            }
+        }
+        if (apiKey.isEmpty()) {
+            throw new Main.Fail(400, "AI hali ulanmagan (GEMINI_API_KEY yoki data/ai-key.txt yo‘q)");
+        }
+
+        String question = Main.need(f, "message").trim();
+        if (question.isEmpty()) {
+            throw new Main.Fail(400, "Savol matni bo‘sh bo‘lishi mumkin emas");
+        }
+        if (question.length() > 4000) {
+            throw new Main.Fail(400, "Savol juda uzun");
+        }
+
+        String system = "Sen Top School Academy o‘quv yordamchisisan. "
+                + "O‘quvchiga istalgan vaqtda, aniq, xatosiz, tushunarli va o‘zbek tilida tezkor javob ber. "
+                + "Zarur bo‘lganda internetdagi dolzarb va tekshirilgan ma'lumotlardan foydalan. "
+                + "Agar o‘quvchi murakkab mavzu yoki masala so‘rasa, avval sodda qilib tushuntir va aniq xulosa ber.\n"
+                + "Studentning darslari:\n" + cut(lessons, 2000);
+
+        StringBuilder conv = new StringBuilder();
+        for (int i = 0; i < 6; i++) {
+            String q = f.get("q" + i);
+            String a = f.get("a" + i);
+            if (q == null || a == null || q.isBlank() || a.isBlank()) {
+                continue;
+            }
+            conv.append("{\"role\":\"user\",\"parts\":[{\"text\":").append(Json.write(cut(q, 1000))).append("}]},");
+            conv.append("{\"role\":\"model\",\"parts\":[{\"text\":").append(Json.write(cut(a, 1500))).append("}]},");
+        }
+        conv.append("{\"role\":\"user\",\"parts\":[{\"text\":").append(Json.write(question)).append("}]}");
+
+        String payload = "{"
+                + "\"system_instruction\":{\"parts\":[{\"text\":" + Json.write(system) + "}]},"
+                + "\"contents\":[" + conv + "],"
+                + "\"tools\":[{\"google_search\":{}}],"
+                + "\"generationConfig\":{\"temperature\":0.3,\"maxOutputTokens\":2048}"
+                + "}";
+
+        int lastStatus = 502;
+        boolean networkIssue = false;
+        String lastErrorDetail = "";
+
+        for (String model : MODELS) {
+            String url = API_BASE + model + ":generateContent?key=" + apiKey;
+            HttpRequest request = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(Duration.ofSeconds(25))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(payload))
+                    .build();
+
+            int attempts = 2;
+            for (int attempt = 1; attempt <= attempts; attempt++) {
+                HttpResponse<String> r;
+                try {
+                    r = CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
+                } catch (IOException e) {
+                    networkIssue = true;
+                    String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                    System.out.println("AI aloqa xatosi [" + model + ", " + attempt + "-urinish]: " + msg);
+                    if (attempt < attempts) {
+                        sleepMs(400L);
+                        continue;
+                    }
+                    break;
+                }
+
+                if (r.statusCode() == 200) {
+                    String parsed = extractText(r.body());
+                    return parsed.isBlank() ? "Javob olinmadi, savolni boshqacha yozib ko‘ring." : parsed.trim();
+                }
+
+                lastStatus = r.statusCode();
+                System.out.println("AI xatosi [" + model + ", " + attempt + "-urinish] " + r.statusCode() + ": " + r.body());
+                lastErrorDetail = r.body();
+
+                if (r.statusCode() == 503 || r.statusCode() == 429 || r.statusCode() >= 500) {
+                    if (attempt < attempts) {
+                        sleepMs(500L);
+                        continue;
+                    }
+                    break;
+                }
+                break;
+            }
+        }
+
+        if (networkIssue) {
+            throw new Main.Fail(502, "Internet yoki Gemini serverga ulanishda vaqtinchalik kechikish bo‘ldi. Qayta yuboring.");
+        }
+        String detail = lastErrorDetail == null ? "" : lastErrorDetail.replaceAll("\\s+", " ").trim();
+        if (detail.length() > 300) detail = detail.substring(0, 300) + "...";
+        throw new Main.Fail(502, "AI vaqtincha javob bermadi (xato " + lastStatus + "). " + (detail.isEmpty() ? "Kalit yoki kvotani tekshiring." : detail));
+    }
+
+    private static void sleepMs(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static String extractText(String body) {
+        Matcher m = Pattern.compile("\"text\"\\s*:\\s*\"((?:[^\"\\\\]++|\\\\.)*+)\"").matcher(body);
+        StringBuilder sb = new StringBuilder();
+        while (m.find()) {
+            String part = unescape(m.group(1));
+            if (!part.isBlank()) {
+                if (!sb.isEmpty()) {
+                    sb.append('\n');
+                }
+                sb.append(part);
+            }
+        }
+        return sb.toString();
+    }
+
+    static String cut(String s, int n) {
+        if (s == null) return "";
+        return s.length() > n ? s.substring(0, n) : s;
+    }
+
+    private static String unescape(String s) {
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c != '\\') {
+                b.append(c);
+                continue;
+            }
+            if (i + 1 >= s.length()) {
+                b.append('\\');
+                break;
+            }
+            char n = s.charAt(++i);
+            switch (n) {
+                case 'n' -> b.append('\n');
+                case 'r' -> b.append('\r');
+                case 't' -> b.append('\t');
+                case 'b' -> b.append('\b');
+                case 'f' -> b.append('\f');
+                case 'u' -> {
+                    if (i + 4 < s.length()) {
+                        b.append((char) Integer.parseInt(s.substring(i + 1, i + 5), 16));
+                        i += 4;
+                    } else {
+                        b.append("\\u");
+                    }
+                }
+                default -> b.append(n);
+            }
+        }
+        return b.toString();
+    }
+}
+==================== src/Certificate.java ====================
+import java.awt.*;
+import java.awt.geom.Rectangle2D;
+import java.awt.geom.RoundRectangle2D;
+import java.awt.image.BufferedImage;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import javax.imageio.ImageIO;
+
+/** Sertifikatni rasm qilib chizadi va A4 (landshaft) PDF ichiga joylaydi. */
+public class Certificate {
+    static final int W = 2105, H = 1488, PASS = 70;
+    static final Color NAVY = new Color(0x0B1437);
+    static final Color GOLD = new Color(0xB88A2E);
+    static final Color GREY = new Color(0x5B6175);
+    static final Color PILL_BG = new Color(0xF6ECC4);
+    static final Color PILL_BORDER = new Color(0xE2DFC8);
+    static final Color LINE_GREY = new Color(0xD8DCE6);
+
+    static String grade(int score) {
+        return score >= 86 ? "A’LO" : score >= 71 ? "YAXSHI" : "QONIQARLI";
+    }
+
+    static byte[] pdf(Store s, Store.User u, Store.Course c) throws IOException {
+        return pdf(s, u, c, "http://192.168.1.17:8090");
+    }
+
+    static byte[] pdf(Store s, Store.User u, Store.Course c, String baseUrl) throws IOException {
+        int score = u.scores.get(c.id);
+        int lessonCount = (int) s.lessons.values().stream().filter(l -> l.courseId == c.id).count();
+        String dateStr = (u.scoreDates != null && u.scoreDates.get(c.id) != null && !u.scoreDates.get(c.id).isBlank())
+                ? u.scoreDates.get(c.id)
+                : LocalDate.now().toString();
+
+        var img = new BufferedImage(W, H, BufferedImage.TYPE_INT_RGB);
+        Graphics2D g = img.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+
+        drawBaseTemplate(g, s);
+
+        String studentName = (u.name == null || u.name.isBlank()) ? "O‘quvchi" : u.name.trim();
+        String courseTitle = (c.title == null || c.title.isBlank()) ? "Yo‘nalish" : c.title.trim();
+
+        int curY = 528;
+        java.util.List<String> nameLines = wrapLines(g, studentName, Font.SANS_SERIF, Font.BOLD, 72, W - 360, 2);
+        for (String nl : nameLines) {
+            centerSans(g, nl, curY, Font.BOLD, 72, NAVY, 0);
+            curY += 76;
+        }
+
+        int lineY = curY - 40;
+        g.setColor(GOLD);
+        g.setStroke(new BasicStroke(3));
+        g.drawLine(W / 2 - 470, lineY, W / 2 + 470, lineY);
+
+        curY = lineY + 78;
+        String descText = "Top School platformasida \"" + courseTitle + "\" yo‘nalishining "
+                + lessonCount + " ta darsini va yakuniy testni "
+                + score + "% (" + score + "/100 ball) "
+                + "natija bilan muvaffaqiyatli o‘tganligi va amaliy bilimlarni o‘zlashtirganligi uchun berildi.";
+        java.util.List<String> descLines = wrapLines(g, descText, Font.SANS_SERIF, Font.PLAIN, 27, W - 380, 3);
+        for (String dl : descLines) {
+            centerSans(g, dl, curY, Font.PLAIN, 27, GREY, 0);
+            curY += 41;
+        }
+
+        int boxW = 1340;
+        String courseUpper = courseTitle.toUpperCase();
+        java.util.List<String> courseLines = wrapLines(g, courseUpper, Font.SANS_SERIF, Font.BOLD, 38, boxW - 80, 2);
+        int boxH = Math.max(112, 46 + courseLines.size() * 44);
+        int boxX = (W - boxW) / 2;
+        int boxY = Math.min(curY + 20, 890);
+
+        g.setColor(PILL_BG);
+        g.fill(new RoundRectangle2D.Float(boxX, boxY, boxW, boxH, 24, 24));
+        g.setColor(PILL_BORDER);
+        g.setStroke(new BasicStroke(2));
+        g.draw(new RoundRectangle2D.Float(boxX, boxY, boxW, boxH, 24, 24));
+
+        int cTextY = boxY + 48 + (courseLines.size() == 1 ? 12 : 0);
+        for (String cl : courseLines) {
+            centerSans(g, cl, cTextY, Font.BOLD, 38, NAVY, 2);
+            cTextY += 44;
+        }
+
+        int resY = Math.min(boxY + boxH + 62, 1025);
+        centerSans(g, "YAKUNIY IMTIHON NATIJASI: " + score + "% (MUVAFFAQIYATLI O‘TDI • " + grade(score) + ")",
+                resY, Font.BOLD, 25, GOLD, 2);
+
+        String certId = Store.buildCertId(s, u, c);
+        int leftX = 330;
+        int midX = 830;
+        int footerTopY = Math.max(resY + 125, 1145);
+        int lineBottomY = footerTopY + 27;
+        int labelBottomY = lineBottomY + 40;
+
+        textSans(g, dateStr, leftX, footerTopY, Font.BOLD, 30, NAVY, 0);
+        g.setColor(LINE_GREY);
+        g.setStroke(new BasicStroke(2));
+        g.drawLine(leftX - 165, lineBottomY, leftX + 165, lineBottomY);
+        textSans(g, "Berilgan sana", leftX, labelBottomY, Font.PLAIN, 23, GREY, 0);
+
+        textMono(g, "ID: " + certId, midX, footerTopY, Font.BOLD | Font.ITALIC, 26, GOLD);
+        g.setColor(LINE_GREY);
+        g.drawLine(midX - 225, lineBottomY, midX + 225, lineBottomY);
+        String studentSummary = "O‘quvchi: " + studentName + " - Ball: " + score + "% (" + grade(score) + ")";
+        java.util.List<String> footLines = wrapLines(g, studentSummary, Font.SANS_SERIF, Font.PLAIN, 21, 450, 2);
+        int fY = labelBottomY;
+        for (String fl : footLines) {
+            textSans(g, fl, midX, fY, Font.PLAIN, 21, GREY, 0);
+            fY += 25;
+        }
+
+        g.dispose();
+
+        var jpg = new ByteArrayOutputStream();
+        ImageIO.write(img, "jpg", jpg);
+        return wrap(jpg.toByteArray());
+    }
+
+    private static void drawQrBlock(Graphics2D g, String payload, int x, int y, int size) {
+        int pad = 14;
+        g.setColor(Color.WHITE);
+        g.fill(new RoundRectangle2D.Float(x - pad, y - pad, size + pad * 2, size + pad * 2 + 28, 16, 16));
+        g.setColor(LINE_GREY);
+        g.setStroke(new BasicStroke(2));
+        g.draw(new RoundRectangle2D.Float(x - pad, y - pad, size + pad * 2, size + pad * 2 + 28, 16, 16));
+
+        boolean[][] qr = QrEncoder.encode(payload);
+        int n = qr.length;
+        double cell = (double) size / n;
+        g.setColor(Color.BLACK);
+        for (int r = 0; r < n; r++) {
+            for (int c = 0; c < n; c++) {
+                if (qr[r][c]) {
+                    int x0 = (int) Math.floor(x + c * cell);
+                    int y0 = (int) Math.floor(y + r * cell);
+                    int x1 = (int) Math.ceil(x + (c + 1) * cell);
+                    int y1 = (int) Math.ceil(y + (r + 1) * cell);
+                    g.fillRect(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
+                }
+            }
+        }
+        textSans(g, "QR PDF Ochish", x + size / 2, y + size + pad + 18, Font.BOLD, 17, GREY, 0);
+    }
+
+    static final class QrEncoder {
+        private static final int SIZE = 41;
+        private static final int TOTAL_CW = 172;
+        private static final int DATA_CW = 136;
+        private static final int ECC_CW = 36;
+        private static final int[] EXP = new int[256];
+        private static final int[] LOG = new int[256];
+
+        static {
+            int x = 1;
+            for (int i = 0; i < 255; i++) {
+                EXP[i] = x;
+                LOG[x] = i;
+                x <<= 1;
+                if ((x & 0x100) != 0) x ^= 0x11D;
+            }
+            EXP[255] = EXP[0];
+        }
+
+        private static int gfMul(int a, int b) {
+            if (a == 0 || b == 0) return 0;
+            return EXP[(LOG[a] + LOG[b]) % 255];
+        }
+
+        static boolean[][] encode(String text) {
+            byte[] raw = text.getBytes(StandardCharsets.ISO_8859_1);
+            if (raw.length > 130) {
+                raw = text.getBytes(StandardCharsets.UTF_8);
+            }
+            int len = Math.min(raw.length, 130);
+
+            var bits = new ArrayList<Integer>();
+            pushBits(bits, 0b0100, 4);
+            pushBits(bits, len, 8);
+            for (int i = 0; i < len; i++) {
+                pushBits(bits, raw[i] & 0xFF, 8);
+            }
+            int maxBits = DATA_CW * 8;
+            pushBits(bits, 0, Math.min(4, maxBits - bits.size()));
+            while (bits.size() % 8 != 0) bits.add(0);
+
+            byte[] data = new byte[DATA_CW];
+            for (int i = 0; i < DATA_CW; i++) {
+                int val = 0;
+                for (int b = 0; b < 8; b++) {
+                    int idx = i * 8 + b;
+                    if (idx < bits.size() && bits.get(idx) == 1) {
+                        val |= (1 << (7 - b));
+                    }
+                }
+                data[i] = (byte) val;
+            }
+            int[] padBytes = {0xEC, 0x11};
+            int pIdx = 0;
+            for (int i = (bits.size() + 7) / 8; i < DATA_CW; i++) {
+                data[i] = (byte) padBytes[pIdx++ % 2];
+            }
+
+            byte[] ecc = rsEncode(data, ECC_CW);
+            byte[] all = new byte[TOTAL_CW];
+            System.arraycopy(data, 0, all, 0, DATA_CW);
+            System.arraycopy(ecc, 0, all, DATA_CW, ECC_CW);
+
+            boolean[][] grid = new boolean[SIZE][SIZE];
+            boolean[][] isFunc = new boolean[SIZE][SIZE];
+
+            drawFinder(grid, isFunc, 0, 0);
+            drawFinder(grid, isFunc, SIZE - 7, 0);
+            drawFinder(grid, isFunc, 0, SIZE - 7);
+            drawAlignment(grid, isFunc, 34, 34);
+
+            for (int i = 8; i < SIZE - 8; i++) {
+                boolean dark = (i % 2 == 0);
+                grid[6][i] = dark; isFunc[6][i] = true;
+                grid[i][6] = dark; isFunc[i][6] = true;
+            }
+
+            grid[33][8] = true;
+            isFunc[33][8] = true;
+            reserveFormat(isFunc);
+
+            int bitPos = 0;
+            int totalBits = TOTAL_CW * 8;
+            boolean upward = true;
+            for (int col = SIZE - 1; col >= 1; col -= 2) {
+                if (col == 6) col--;
+                for (int step = 0; step < SIZE; step++) {
+                    int r = upward ? (SIZE - 1 - step) : step;
+                    for (int dx = 0; dx < 2; dx++) {
+                        int c = col - dx;
+                        if (isFunc[r][c]) continue;
+                        boolean dark = false;
+                        if (bitPos < totalBits) {
+                            int cw = all[bitPos / 8] & 0xFF;
+                            dark = ((cw >> (7 - (bitPos % 8))) & 1) == 1;
+                            bitPos++;
+                        }
+                        if ((r + c) % 2 == 0) dark = !dark;
+                        grid[r][c] = dark;
+                    }
+                }
+                upward = !upward;
+            }
+
+            placeFormat(grid, formatBits(0b01000));
+            return grid;
+        }
+
+        private static byte[] rsEncode(byte[] data, int eccLen) {
+            int[] gen = new int[eccLen + 1];
+            gen[0] = 1;
+            for (int i = 0; i < eccLen; i++) {
+                int factor = EXP[i];
+                for (int j = eccLen; j >= 1; j--) {
+                    gen[j] = gen[j] ^ gfMul(gen[j - 1], factor);
+                }
+            }
+            int[] reg = new int[eccLen];
+            for (byte b : data) {
+                int d = b & 0xFF;
+                int top = d ^ reg[0];
+                System.arraycopy(reg, 1, reg, 0, eccLen - 1);
+                reg[eccLen - 1] = 0;
+                for (int i = 0; i < eccLen; i++) {
+                    reg[i] ^= gfMul(gen[i + 1], top);
+                }
+            }
+            byte[] out = new byte[eccLen];
+            for (int i = 0; i < eccLen; i++) out[i] = (byte) reg[i];
+            return out;
+        }
+
+        private static int formatBits(int data5) {
+            int v = data5 << 10;
+            int poly = 0b10100110111;
+            for (int i = 14; i >= 10; i--) {
+                if (((v >> i) & 1) != 0) {
+                    v ^= (poly << (i - 10));
+                }
+            }
+            return ((data5 << 10) | v) ^ 0b101010000010010;
+        }
+
+        private static void reserveFormat(boolean[][] isFunc) {
+            for (int i = 0; i < 9; i++) {
+                if (i < SIZE) { isFunc[8][i] = true; isFunc[i][8] = true; }
+            }
+            for (int i = 0; i < 8; i++) {
+                isFunc[8][SIZE - 1 - i] = true;
+                isFunc[SIZE - 1 - i][8] = true;
+            }
+        }
+
+        private static void placeFormat(boolean[][] g, int bits15) {
+            int[][] aroundTopLeft = {
+                    {8, 0}, {8, 1}, {8, 2}, {8, 3}, {8, 4}, {8, 5}, {8, 7}, {8, 8},
+                    {7, 8}, {5, 8}, {4, 8}, {3, 8}, {2, 8}, {1, 8}, {0, 8}
+            };
+            for (int i = 0; i < 15; i++) {
+                boolean dark = ((bits15 >> (14 - i)) & 1) == 1;
+                g[aroundTopLeft[i][0]][aroundTopLeft[i][1]] = dark;
+            }
+            for (int i = 0; i < 7; i++) {
+                boolean dark = ((bits15 >> (14 - i)) & 1) == 1;
+                g[SIZE - 1 - i][8] = dark;
+            }
+            for (int i = 7; i < 15; i++) {
+                boolean dark = ((bits15 >> (14 - i)) & 1) == 1;
+                g[8][SIZE - 15 + i] = dark;
+            }
+        }
+
+        private static void drawFinder(boolean[][] g, boolean[][] f, int r0, int c0) {
+            for (int r = -1; r <= 7; r++) {
+                for (int c = -1; c <= 7; c++) {
+                    int rr = r0 + r, cc = c0 + c;
+                    if (rr < 0 || cc < 0 || rr >= SIZE || cc >= SIZE) continue;
+                    f[rr][cc] = true;
+                    boolean dark = (r >= 0 && r <= 6 && c >= 0 && c <= 6)
+                            && (r == 0 || r == 6 || c == 0 || c == 6 || (r >= 2 && r <= 4 && c >= 2 && c <= 4));
+                    g[rr][cc] = dark;
+                }
+            }
+        }
+
+        private static void drawAlignment(boolean[][] g, boolean[][] f, int cr, int cc) {
+            for (int r = -2; r <= 2; r++) {
+                for (int c = -2; c <= 2; c++) {
+                    int rr = cr + r, cIdx = cc + c;
+                    f[rr][cIdx] = true;
+                    g[rr][cIdx] = (Math.abs(r) == 2 || Math.abs(c) == 2 || (r == 0 && c == 0));
+                }
+            }
+        }
+
+        private static void pushBits(ArrayList<Integer> out, int val, int count) {
+            for (int i = count - 1; i >= 0; i--) {
+                out.add((val >> i) & 1);
+            }
+        }
+    }
+
+    private static void drawBaseTemplate(Graphics2D g, Store s) {
+        g.setColor(Color.WHITE);
+        g.fillRect(0, 0, W, H);
+
+        g.setColor(NAVY);
+        g.setStroke(new BasicStroke(24));
+        g.drawRect(36, 36, W - 72, H - 72);
+
+        g.setColor(GOLD);
+        g.setStroke(new BasicStroke(5));
+        g.drawRect(82, 82, W - 164, H - 164);
+
+        g.setColor(LINE_GREY);
+        g.setStroke(new BasicStroke(2));
+        g.drawRect(102, 102, W - 204, H - 204);
+
+        int badgeW = 200, badgeH = 185;
+        int badgeX = (W - badgeW) / 2, badgeY = 120;
+        g.setColor(Color.WHITE);
+        g.fill(new RoundRectangle2D.Float(badgeX, badgeY, badgeW, badgeH, 28, 28));
+        g.setColor(NAVY);
+        g.setStroke(new BasicStroke(8));
+        g.draw(new RoundRectangle2D.Float(badgeX, badgeY, badgeW, badgeH, 28, 28));
+
+        BufferedImage logo = read(s.logo);
+        if (logo != null) {
+            double k = Math.min((badgeW - 36.0) / logo.getWidth(), (badgeH - 36.0) / logo.getHeight());
+            int lw = Math.max(1, (int) (logo.getWidth() * k));
+            int lh = Math.max(1, (int) (logo.getHeight() * k));
+            g.drawImage(logo, badgeX + (badgeW - lw) / 2, badgeY + (badgeH - lh) / 2, lw, lh, null);
+        }
+
+        centerSans(g, "TOP SCHOOL ONLAYN MAKTABI", 350, Font.BOLD, 28, NAVY, 4);
+        centerSerif(g, "CERTIFICATE OF COMPLETION", 415, Font.BOLD | Font.ITALIC, 62, GOLD);
+        centerSans(g, "USHBU SERTIFIKAT QUYIDAGI O‘QUVCHIGA TOPSHIRILADI", 460, Font.PLAIN, 23, GREY, 3);
+
+        int stampCenterX = 1690;
+        int stampCenterY = 1135;
+        int outerR = 142;
+        int innerR = 126;
+
+        g.setColor(Color.WHITE);
+        g.fillOval(stampCenterX - outerR, stampCenterY - outerR, outerR * 2, outerR * 2);
+
+        g.setColor(NAVY);
+        g.setStroke(new BasicStroke(12));
+        g.drawOval(stampCenterX - outerR, stampCenterY - outerR, outerR * 2, outerR * 2);
+
+        g.setColor(GOLD);
+        g.setStroke(new BasicStroke(3));
+        g.drawOval(stampCenterX - innerR, stampCenterY - innerR, innerR * 2, innerR * 2);
+
+        if (logo != null) {
+            double k = Math.min(148.0 / logo.getWidth(), 128.0 / logo.getHeight());
+            int sw = Math.max(1, (int) (logo.getWidth() * k));
+            int sh = Math.max(1, (int) (logo.getHeight() * k));
+            g.drawImage(logo, stampCenterX - sw / 2, stampCenterY - sh / 2 - 12, sw, sh, null);
+        }
+        centerSansAt(g, "TOP SCHOOL", stampCenterX, stampCenterY + 84, Font.BOLD, 26, NAVY, 2);
+        textSans(g, "Rasmiy tasdiq", stampCenterX, 1345, Font.PLAIN, 22, GREY, 0);
+    }
+
+    private static java.util.List<String> wrapLines(Graphics2D g, String text, String family, int style, int size, int maxWidth, int maxLines) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (text == null || text.isBlank()) {
+            out.add("");
+            return out;
+        }
+        Font font = new Font(family, style, size);
+        FontMetrics fm = g.getFontMetrics(font);
+        String[] words = text.trim().split("\\s+");
+        StringBuilder current = new StringBuilder();
+        for (String w : words) {
+            if (out.size() >= maxLines) break;
+            String candidate = current.length() == 0 ? w : current + " " + w;
+            if (fm.stringWidth(candidate) <= maxWidth || current.length() == 0) {
+                current = new StringBuilder(candidate);
+            } else {
+                out.add(current.toString());
+                current = new StringBuilder(w);
+            }
+        }
+        if (out.size() < maxLines && current.length() > 0) {
+            out.add(current.toString());
+        }
+        if (out.size() == maxLines && fm.stringWidth(out.get(maxLines - 1)) > maxWidth) {
+            String last = out.get(maxLines - 1);
+            while (last.length() > 1 && fm.stringWidth(last + "...") > maxWidth) {
+                last = last.substring(0, last.length() - 1);
+            }
+            out.set(maxLines - 1, last + "...");
+        }
+        return out;
+    }
+
+    private static String firstNonBlank(String a, String b) {
+        if (a != null && !a.isBlank()) return a;
+        if (b != null && !b.isBlank()) return b;
+        return null;
+    }
+
+    private static BufferedImage read(String file) {
+        if (file == null || file.isBlank()) return null;
+        try { return ImageIO.read(Store.UPLOADS.resolve(file).toFile()); }
+        catch (IOException e) { return null; }
+    }
+
+    private static void centerSans(Graphics2D g, String t, int y, int style, int size, Color color, int tracking) {
+        text(g, Font.SANS_SERIF, t, W / 2, y, style, size, color, tracking);
+    }
+
+    private static void centerSansAt(Graphics2D g, String t, int cx, int y, int style, int size, Color color, int tracking) {
+        text(g, Font.SANS_SERIF, t, cx, y, style, size, color, tracking);
+    }
+
+    private static void centerSerif(Graphics2D g, String t, int y, int style, int size, Color color) {
+        text(g, Font.SERIF, t, W / 2, y, style, size, color, 0);
+    }
+
+    private static void textSans(Graphics2D g, String t, int cx, int y, int style, int size, Color color, int tracking) {
+        text(g, Font.SANS_SERIF, t, cx, y, style, size, color, tracking);
+    }
+
+    private static void textMono(Graphics2D g, String t, int cx, int y, int style, int size, Color color) {
+        text(g, Font.MONOSPACED, t, cx, y, style, size, color, 0);
+    }
+
+    private static void text(Graphics2D g, String family, String t, int cx, int y, int style, int size, Color color, int tracking) {
+        if (t == null) t = "";
+        Font f = new Font(family, style, size);
+        Rectangle2D r = f.getStringBounds(t, g.getFontRenderContext());
+        int maxW = W - 260;
+        if (r.getWidth() > maxW && r.getWidth() > 0) {
+            f = f.deriveFont((float) (size * maxW / r.getWidth()));
+            r = f.getStringBounds(t, g.getFontRenderContext());
+        }
+        g.setFont(f);
+        g.setColor(color);
+        if (tracking <= 0) {
+            g.drawString(t, (float) (cx - r.getWidth() / 2), y);
+        } else {
+            double totalW = r.getWidth() + Math.max(0, t.length() - 1) * tracking;
+            float curX = (float) (cx - totalW / 2);
+            for (int i = 0; i < t.length(); i++) {
+                String ch = String.valueOf(t.charAt(i));
+                g.drawString(ch, curX, y);
+                curX += (float) f.getStringBounds(ch, g.getFontRenderContext()).getWidth() + tracking;
+            }
+        }
+    }
+
+    private static byte[] wrap(byte[] jpg) throws IOException {
+        var out = new ByteArrayOutputStream();
+        var offsets = new ArrayList<Integer>();
+        String draw = "q 842 0 0 595 0 0 cm /Im Do Q";
+        put(out, "%PDF-1.4\n");
+        offsets.add(out.size()); put(out, "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n");
+        offsets.add(out.size()); put(out, "2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n");
+        offsets.add(out.size()); put(out, "3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 842 595]/Resources<</XObject<</Im 4 0 R>>>>/Contents 5 0 R>>endobj\n");
+        offsets.add(out.size()); put(out, "4 0 obj<</Type/XObject/Subtype/Image/Width " + W + "/Height " + H
+                + "/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/DCTDecode/Length " + jpg.length + ">>stream\n");
+        out.write(jpg); put(out, "\nendstream endobj\n");
+        offsets.add(out.size()); put(out, "5 0 obj<</Length " + draw.length() + ">>stream\n" + draw + "\nendstream endobj\n");
+        int xref = out.size();
+        put(out, "xref\n0 6\n0000000000 65535 f \n");
+        for (int o : offsets) put(out, String.format("%010d 00000 n \n", o));
+        put(out, "trailer<</Size 6/Root 1 0 R>>\nstartxref\n" + xref + "\n%%EOF");
+        return out.toByteArray();
+    }
+
+    private static void put(OutputStream o, String s) throws IOException {
+        o.write(s.getBytes(StandardCharsets.US_ASCII));
+    }
+}
+==================== src/Exam.java ====================
+import java.io.*;
+import java.nio.file.*;
+import java.time.LocalDate;
+import java.util.*;
+
+/** Imtihon savollari, test urinishlari va natijalarni boshqaradi. */
+public class Exam implements Serializable {
+    private static final long serialVersionUID = 2L;
+    static final Path FILE = Store.DIR.resolve("exam.bin");
+    static final int DURATION_SEC = 20 * 60;
+
+    public static class Question implements Serializable {
+        private static final long serialVersionUID = 2L;
+        int id, course, correct;
+        String text;
+        String[] options = new String[0];
+    }
+
+    public static class Attempt implements Serializable {
+        private static final long serialVersionUID = 2L;
+        int id, course, user, leaves;
+        long startedAt;
+        boolean done;
+        Integer score;
+        int[] questionIds = new int[0];
+        Map<Integer, Integer> answers = new HashMap<>();
+    }
+
+    int nextId = 1;
+    Question[] questions = new Question[0];
+    Attempt[] attempts = new Attempt[0];
+
+    static Exam load() throws Exception {
+        Files.createDirectories(Store.DIR);
+        if (Files.exists(FILE)) {
+            try (var in = new ObjectInputStream(Files.newInputStream(FILE))) {
+                Exam e = (Exam) in.readObject();
+                if (e.questions == null) e.questions = new Question[0];
+                for (Question q : e.questions) {
+                    if (q.options == null) q.options = new String[0];
+                }
+                if (e.attempts == null) e.attempts = new Attempt[0];
+                for (Attempt a : e.attempts) {
+                    if (a.questionIds == null) a.questionIds = new int[0];
+                    if (a.answers == null) a.answers = new HashMap<>();
+                }
+                return e;
+            }
+        }
+        return new Exam();
+    }
+
+    synchronized void save() throws IOException {
+        Path tmp = Store.DIR.resolve("exam.tmp");
+        try (var out = new ObjectOutputStream(Files.newOutputStream(tmp))) {
+            out.writeObject(this);
+        }
+        Files.move(tmp, FILE, StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    private void addQuestion(Question q) {
+        Question[] next = Arrays.copyOf(questions, questions.length + 1);
+        next[questions.length] = q;
+        questions = next;
+    }
+
+    private void removeQuestionById(int id) {
+        int count = 0;
+        for (Question q : questions) {
+            if (q.id != id) count++;
+        }
+        Question[] next = new Question[count];
+        int idx = 0;
+        for (Question q : questions) {
+            if (q.id != id) next[idx++] = q;
+        }
+        questions = next;
+    }
+
+    private void addAttempt(Attempt a) {
+        Attempt[] next = Arrays.copyOf(attempts, attempts.length + 1);
+        next[attempts.length] = a;
+        attempts = next;
+    }
+
+    private void removeAttempts(int userId, int courseId) {
+        int count = 0;
+        for (Attempt a : attempts) {
+            if (!(a.user == userId && a.course == courseId)) count++;
+        }
+        Attempt[] next = new Attempt[count];
+        int idx = 0;
+        for (Attempt a : attempts) {
+            if (!(a.user == userId && a.course == courseId)) next[idx++] = a;
+        }
+        attempts = next;
+    }
+
+    private Question findQuestion(int id) {
+        for (Question q : questions) {
+            if (q.id == id) return q;
+        }
+        return null;
+    }
+
+    private static boolean hasId(int[] arr, int id) {
+        if (arr == null) return false;
+        for (int v : arr) {
+            if (v == id) return true;
+        }
+        return false;
+    }
+
+    void generateForCourse(Store db, int courseId) throws IOException {
+        for (Question q : questions) {
+            if (q.course == courseId) return;
+        }
+        Store.Course c = db.courses.get(courseId);
+        if (c == null) return;
+
+        int lessonCount = 0;
+        for (Store.Lesson l : db.lessons.values()) {
+            if (l.courseId == courseId) lessonCount++;
+        }
+        if (lessonCount == 0) return;
+
+        for (Store.Lesson l : db.lessons.values()) {
+            if (l.courseId != courseId) continue;
+
+            Question q1 = new Question();
+            q1.id = nextId++;
+            q1.course = courseId;
+            q1.text = "\"" + l.title + "\" darsi bo‘yicha asosiy maqsad nimadan iborat?";
+            q1.options = new String[]{
+                    "Mavzuni amaliy qo‘llash va asosiy tamoyillarni o‘zlashtirish",
+                    "Faqat nazariy ta’rifni yod olish",
+                    "Darsni o‘tkazib yuborish",
+                    "Hech biri to‘g‘ri emas"
+            };
+            q1.correct = 0;
+            addQuestion(q1);
+
+            Question q2 = new Question();
+            q2.id = nextId++;
+            q2.course = courseId;
+            q2.text = "\"" + l.title + "\" darsidagi bilimlarni mustahkamlashning eng samarali usuli qaysi?";
+            q2.options = new String[]{
+                    "Amaliy vazifa bajarish va xatolarni tahlil qilish",
+                    "Faqat videoni oxirigacha o‘tkazib yuborish",
+                    "Testni taxmin bilan belgilash",
+                    "Keyingi darsga o‘tmaslik"
+            };
+            q2.correct = 0;
+            addQuestion(q2);
+        }
+        save();
+    }
+
+    Attempt active(Store db, int userId) {
+        long now = System.currentTimeMillis();
+        boolean changed = false;
+        for (Attempt a : attempts) {
+            if (a.user == userId && !a.done) {
+                long elapsedSec = (now - a.startedAt) / 1000L;
+                if (elapsedSec >= DURATION_SEC) {
+                    finishAttempt(db, a);
+                    changed = true;
+                } else {
+                    return a;
+                }
+            }
+        }
+        if (changed) {
+            try { save(); } catch (IOException ignored) { }
+        }
+        return null;
+    }
+
+    private void finishAttempt(Store db, Attempt a) {
+        if (a.done) return;
+        a.done = true;
+        int total = 0;
+        int right = 0;
+        for (int qid : a.questionIds) {
+            Question q = findQuestion(qid);
+            if (q == null) continue;
+            total++;
+            Integer chosen = a.answers.get(q.id);
+            if (chosen != null && chosen == q.correct) {
+                right++;
+            }
+        }
+        int score = total > 0 ? (int) Math.round((right * 100.0) / total) : 0;
+        a.score = score;
+
+        Store.User u = db.users.get(a.user);
+        if (u != null) {
+            if (u.scores == null) u.scores = new HashMap<>();
+            if (u.scoreDates == null) u.scoreDates = new HashMap<>();
+            u.scores.put(a.course, score);
+            u.scoreDates.put(a.course, LocalDate.now().toString());
+            if (score >= 85 && a.leaves == 0) {
+                Store.Course c = db.courses.get(a.course);
+                db.addCoinTx(u, 15, "PENDING", "Imtihon yuqori natija (" + score + "%): " + (c != null ? c.title : "Kurs"));
+            }
+        }
+    }
+
+    Map<String, Object> view(Store db, Store.User me) {
+        boolean staff = !"STUDENT".equals(me.role);
+        Attempt act = active(db, me.id);
+        Map<String, Object> activeMap = null;
+        if (act != null && !staff) {
+            long elapsedSec = Math.max(0L, (System.currentTimeMillis() - act.startedAt) / 1000L);
+            long leftSec = Math.max(0L, DURATION_SEC - elapsedSec);
+            int validCount = 0;
+            for (int qid : act.questionIds) {
+                if (findQuestion(qid) != null) validCount++;
+            }
+            var qArr = new Map<?, ?>[validCount];
+            int idx = 0;
+            for (int qid : act.questionIds) {
+                Question q = findQuestion(qid);
+                if (q != null) {
+                    qArr[idx++] = Json.obj(
+                            "id", q.id,
+                            "text", q.text,
+                            "options", q.options,
+                            "chosen", act.answers.get(q.id)
+                    );
+                }
+            }
+            activeMap = Json.obj(
+                    "id", act.id,
+                    "course", act.course,
+                    "left", leftSec,
+                    "leaves", act.leaves,
+                    "questions", qArr
+            );
+        }
+
+        Set<Integer> doneLessons = (me.completedLessons != null) ? me.completedLessons : Set.of();
+        int cCount = 0;
+        for (Integer cid : me.courses) {
+            if (db.courses.get(cid) != null) cCount++;
+        }
+        var courseArr = new Map<?, ?>[cCount];
+        int cIdx = 0;
+        for (Integer cid : me.courses) {
+            Store.Course c = db.courses.get(cid);
+            if (c == null) continue;
+            int qCount = 0;
+            for (Question q : questions) {
+                if (q.course == cid) qCount++;
+            }
+            int totalLessons = 0;
+            int completedCount = 0;
+            for (Store.Lesson l : db.lessons.values()) {
+                if (l.courseId == cid) {
+                    totalLessons++;
+                    if (doneLessons.contains(l.id)) completedCount++;
+                }
+            }
+            boolean lessonsCompleted = totalLessons > 0 && completedCount >= totalLessons;
+            boolean taken = false;
+            for (Attempt a : attempts) {
+                if (a.user == me.id && a.course == cid && a.done) {
+                    taken = true;
+                    break;
+                }
+            }
+            courseArr[cIdx++] = Json.obj(
+                    "course", cid,
+                    "count", qCount,
+                    "totalLessons", totalLessons,
+                    "completedLessons", completedCount,
+                    "lessonsCompleted", lessonsCompleted,
+                    "taken", taken
+            );
+        }
+
+        var allQuestions = staff ? new Map<?, ?>[questions.length] : new Map<?, ?>[0];
+        if (staff) {
+            for (int i = 0; i < questions.length; i++) {
+                Question q = questions[i];
+                allQuestions[i] = Json.obj(
+                        "id", q.id,
+                        "course", q.course,
+                        "text", q.text,
+                        "options", q.options,
+                        "correct", q.correct
+                );
+            }
+        }
+
+        var allAttempts = staff ? new Map<?, ?>[attempts.length] : new Map<?, ?>[0];
+        if (staff) {
+            for (int i = 0; i < attempts.length; i++) {
+                Attempt a = attempts[i];
+                allAttempts[i] = Json.obj(
+                        "id", a.id,
+                        "course", a.course,
+                        "user", a.user,
+                        "done", a.done,
+                        "score", a.score,
+                        "leaves", a.leaves
+                );
+            }
+        }
+
+        return Json.obj(
+                "active", activeMap,
+                "courses", courseArr,
+                "questions", allQuestions,
+                "attempts", allAttempts
+        );
+    }
+
+    private void start(Store db, Store.User me, int courseId) throws IOException {
+        if (!db.courses.containsKey(courseId)) {
+            throw new Main.Fail(404, "Kurs topilmadi");
+        }
+        for (Attempt a : attempts) {
+            if (a.user == me.id && a.course == courseId && a.done) {
+                throw new Main.Fail(400, "Imtihon faqat bir marta topshiriladi");
+            }
+        }
+        Attempt existing = active(db, me.id);
+        if (existing != null) {
+            return;
+        }
+        int poolLen = 0;
+        for (Question q : questions) {
+            if (q.course == courseId) poolLen++;
+        }
+        if (poolLen == 0) {
+            throw new Main.Fail(400, "Bu kurs uchun imtihon yo‘q");
+        }
+        Question[] pool = new Question[poolLen];
+        int pIdx = 0;
+        for (Question q : questions) {
+            if (q.course == courseId) pool[pIdx++] = q;
+        }
+        Random rnd = new Random();
+        for (int i = pool.length - 1; i > 0; i--) {
+            int j = rnd.nextInt(i + 1);
+            Question tmp = pool[i];
+            pool[i] = pool[j];
+            pool[j] = tmp;
+        }
+        int limit = Math.min(pool.length, 25);
+        Attempt a = new Attempt();
+        a.id = nextId++;
+        a.course = courseId;
+        a.user = me.id;
+        a.startedAt = System.currentTimeMillis();
+        a.questionIds = new int[limit];
+        for (int i = 0; i < limit; i++) {
+            a.questionIds[i] = pool[i].id;
+        }
+        addAttempt(a);
+        save();
+    }
+
+    void action(String path, Store db, Store.User me, Map<String, String> f) throws Exception {
+        boolean staff = !"STUDENT".equals(me.role);
+        if (staff) {
+            switch (path) {
+                case "/api/exam/question" -> {
+                    int course = Main.num(f, "course");
+                    String text = Main.need(f, "text");
+                    String o0 = Main.need(f, "o0");
+                    String o1 = Main.need(f, "o1");
+                    String o2 = Main.need(f, "o2");
+                    String o3 = Main.need(f, "o3");
+                    int correct = Main.num(f, "correct");
+                    if (correct < 0 || correct > 3 || !db.courses.containsKey(course)) {
+                        throw new Main.Fail(400, "Noto‘g‘ri ma’lumot");
+                    }
+                    Question q = new Question();
+                    q.id = nextId++;
+                    q.course = course;
+                    q.text = text;
+                    q.options = new String[]{o0, o1, o2, o3};
+                    q.correct = correct;
+                    addQuestion(q);
+                    save();
+                }
+                case "/api/exam/delete" -> {
+                    int id = Main.num(f, "id");
+                    removeQuestionById(id);
+                    save();
+                }
+                case "/api/exam/reset" -> {
+                    int userId = Main.num(f, "user");
+                    int courseId = Main.num(f, "course");
+                    removeAttempts(userId, courseId);
+                    Store.User u = db.users.get(userId);
+                    if (u != null && u.scores != null) {
+                        u.scores.remove(courseId);
+                    }
+                    save();
+                    db.save();
+                }
+                default -> throw new Main.Fail(404, "Topilmadi");
+            }
+        } else {
+            switch (path) {
+                case "/api/exam/start" -> start(db, me, Main.num(f, "course"));
+                case "/api/exam/answer" -> {
+                    Attempt a = active(db, me.id);
+                    if (a == null) throw new Main.Fail(400, "Imtihon yakunlangan");
+                    int qId = Main.num(f, "question");
+                    int choice = Main.num(f, "choice");
+                    if (!hasId(a.questionIds, qId)) {
+                        throw new Main.Fail(400, "Savol topilmadi");
+                    }
+                    a.answers.put(qId, choice);
+                    save();
+                }
+                case "/api/exam/leave" -> {
+                    Attempt a = active(db, me.id);
+                    if (a != null) {
+                        a.leaves++;
+                        if (a.leaves >= 2) {
+                            finishAttempt(db, a);
+                            db.save();
+                        }
+                        save();
+                    }
+                }
+                case "/api/exam/finish" -> {
+                    Attempt a = active(db, me.id);
+                    if (a != null) {
+                        finishAttempt(db, a);
+                        save();
+                        db.save();
+                    }
+                }
+                default -> throw new Main.Fail(404, "Topilmadi");
+            }
+        }
+    }
+}==================== src/Json.java ====================
+import java.util.*;
+
+/** Kichik JSON yozuvchi (tashqi kutubxonasiz). */
+public class Json {
+    static Map<String, Object> obj(Object... kv) {
+        var m = new LinkedHashMap<String, Object>();
+        for (int i = 0; i < kv.length; i += 2) m.put((String) kv[i], kv[i + 1]);
+        return m;
+    }
+
+    static String write(Object o) {
+        if (o == null) return "null";
+        if (o instanceof Number || o instanceof Boolean) return o.toString();
+        if (o instanceof Map<?, ?> m) {
+            var j = new StringJoiner(",", "{", "}");
+            m.forEach((k, v) -> j.add(write(k.toString()) + ":" + write(v)));
+            return j.toString();
+        }
+        if (o instanceof Collection<?> c) {
+            var j = new StringJoiner(",", "[", "]");
+            c.forEach(v -> j.add(write(v)));
+            return j.toString();
+        }
+        var b = new StringBuilder("\"");
+        for (char ch : o.toString().toCharArray()) {
+            if (ch == '"' || ch == '\\') b.append('\\').append(ch);
+            else if (ch < 32) b.append(String.format("\\u%04x", (int) ch));
+            else b.append(ch);
+        }
+        return b.append('"').toString();
+    }
+}
+==================== src/Main.java ====================
+import com.sun.net.httpserver.*;
+import java.awt.*;
+import java.awt.image.BufferedImage;
+import java.io.*;
+import java.net.*;
+import java.nio.file.*;
+import java.security.MessageDigest;
+import java.time.LocalDate;
+import java.util.*;
+import java.util.List;
+import java.util.concurrent.*;
+import javax.imageio.ImageIO;
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+/** Top School Academy serveri. Ishga tushirish: Main klassini Run qiling. */
+public class Main {
+    static Store db;
+    static Exam exam;
+    static final Map<String, Integer> sessions = new ConcurrentHashMap<>();
+    static final Map<String, long[]> fails = new ConcurrentHashMap<>();
+
+    static class MeetMsg {
+        final long id;
+        final String room;
+        final int fromId;
+        final String fromName;
+        final String type;
+        final String payload;
+        MeetMsg(long id, String room, int fromId, String fromName, String type, String payload) {
+            this.id = id;
+            this.room = room;
+            this.fromId = fromId;
+            this.fromName = fromName;
+            this.type = type;
+            this.payload = payload;
+        }
+    }
+
+    static final Map<String, CopyOnWriteArrayList<MeetMsg>> meetRooms = new ConcurrentHashMap<>();
+    static final java.util.concurrent.atomic.AtomicLong meetSeq = new java.util.concurrent.atomic.AtomicLong(1);
+
+    static class Fail extends RuntimeException {
+        final int code;
+        Fail(int code, String msg) { super(msg); this.code = code; }
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.setProperty("java.awt.headless", "true");
+        db = Store.load();
+        exam = Exam.load();
+        synchronized (db) {
+            for (Integer cid : db.courses.keySet()) {
+                exam.generateForCourse(db, cid);
+            }
+            db.saveIfDirty();
+        }
+        int port = args.length > 0 ? Integer.parseInt(args[0]) : 8090;
+        HttpServer server = HttpServer.create(new InetSocketAddress(port), 256);
+        server.createContext("/", Main::handle);
+
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                16,
+                128,
+                60L,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(2000),
+                new ThreadPoolExecutor.CallerRunsPolicy()
+        );
+        server.setExecutor(pool);
+        server.start();
+
+        System.out.println("Kompyuterda:  http://localhost:" + port);
+        for (var ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+            for (var a : Collections.list(ni.getInetAddresses())) {
+                if (a instanceof Inet4Address && a.isSiteLocalAddress()) {
+                    System.out.println("Telefonda:    http://" + a.getHostAddress() + ":" + port);
+                }
+            }
+        }
+    }
+
+    static void handle(HttpExchange x) {
+        try (x) {
+            Headers h = x.getResponseHeaders();
+            h.set("X-Content-Type-Options", "nosniff");
+            h.set("X-Frame-Options", "SAMEORIGIN");
+            h.set("Referrer-Policy", "no-referrer");
+            try {
+                route(x);
+            } catch (Fail f) {
+                json(x, f.code, Json.obj("error", f.getMessage()));
+            } catch (NumberFormatException e) {
+                json(x, 400, Json.obj("error", "Raqam noto‘g‘ri"));
+            } catch (IOException e) {
+                // mijoz ulanishni uzsa yoki video to'xtasa - xavfli emas
+            } catch (Exception e) {
+                e.printStackTrace();
+                json(x, 500, Json.obj("error", "Server xatosi"));
+            }
+        } catch (IOException ignored) { }
+    }
+
+    static String requestBaseUrl(HttpExchange x) {
+        String host = x.getRequestHeaders().getFirst("Host");
+        if (host != null && !host.isBlank() && !host.contains("\r") && !host.contains("\n")) {
+            return "http://" + host.trim();
+        }
+        try {
+            for (var ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                for (var a : Collections.list(ni.getInetAddresses())) {
+                    if (a instanceof Inet4Address && a.isSiteLocalAddress()) {
+                        return "http://" + a.getHostAddress() + ":" + x.getLocalAddress().getPort();
+                    }
+                }
+            }
+        } catch (Exception ignored) { }
+        return "http://localhost:" + x.getLocalAddress().getPort();
+    }
+
+    static void route(HttpExchange x) throws Exception {
+        String path = x.getRequestURI().getPath();
+        boolean post = x.getRequestMethod().equals("POST");
+        Map<String, String> q = params(x.getRequestURI().getRawQuery());
+
+        switch (path) {
+            case "/", "/index.html" -> { staticFile(x, "index.html", "text/html; charset=utf-8"); return; }
+            case "/app.js" -> { staticFile(x, "app.js", "text/javascript; charset=utf-8"); return; }
+            case "/app.css" -> { staticFile(x, "app.css", "text/css; charset=utf-8"); return; }
+            case "/manifest.json" -> { staticFile(x, "manifest.json", "application/manifest+json; charset=utf-8"); return; }
+            case "/sw.js" -> { staticFile(x, "sw.js", "text/javascript; charset=utf-8"); return; }
+            case "/icon.png" -> { icon(x); return; }
+            case "/logo.jpg" -> { staticFile(x, "logo.jpg", "image/jpeg"); return; }
+            case "/logo" -> {
+                String logoFile;
+                synchronized (db) { logoFile = db.logo; }
+                if (logoFile == null) icon(x); else media(x, logoFile);
+                return;
+            }
+            case "/cert" -> {
+                if (post) throw new Fail(405, "Faqat GET");
+                String targetId = q.getOrDefault("id", "").trim().toUpperCase();
+                if (targetId.isEmpty()) throw new Fail(400, "Sertifikat ID ko‘rsatilmagan");
+                byte[] pdf;
+                String filename;
+                synchronized (db) {
+                    Store.User foundUser = null;
+                    Store.Course foundCourse = null;
+                    for (Store.User u : db.users.values()) {
+                        if (!"STUDENT".equals(u.role)) continue;
+                        for (Integer cid : u.courses) {
+                            Store.Course c = db.courses.get(cid);
+                            Integer sc = u.scores.get(cid);
+                            if (c == null || sc == null || sc < Certificate.PASS || !allLessonsCompleted(u, cid)) continue;
+                            if (Store.buildCertId(db, u, c).equalsIgnoreCase(targetId)) {
+                                foundUser = u;
+                                foundCourse = c;
+                                break;
+                            }
+                        }
+                        if (foundUser != null) break;
+                    }
+                    if (foundUser == null) throw new Fail(404, "Sertifikat topilmadi yoki tasdiqlanmagan");
+                    pdf = Certificate.pdf(db, foundUser, foundCourse, requestBaseUrl(x));
+                    filename = "sertifikat-" + targetId.toLowerCase() + ".pdf";
+                }
+                x.getResponseHeaders().set("Content-Disposition", "inline; filename=\"" + filename + "\"");
+                send(x, 200, "application/pdf", pdf);
+                return;
+            }
+        }
+
+        if (post && x.getRequestHeaders().getFirst("X-App") == null) {
+            throw new Fail(403, "Ruxsat yo‘q");
+        }
+
+        if (path.equals("/api/login") && post) {
+            login(x);
+            return;
+        }
+
+        Store.User me = current(x);
+        if (me == null) throw new Fail(401, "Avval tizimga kiring");
+        boolean owner = "OWNER".equals(me.role);
+        boolean teacher = "TEACHER".equals(me.role);
+        boolean staff = owner || "ADMIN".equals(me.role) || teacher;
+
+        boolean inExam;
+        synchronized (db) { inExam = !staff && exam.active(db, me.id) != null; }
+        if (inExam && (path.startsWith("/media/") || path.equals("/api/ai") || path.startsWith("/api/meet/"))) {
+            throw new Fail(403, "Imtihon vaqtida yopiq");
+        }
+        if (path.equals("/api/exam") && !post) {
+            Map<String, Object> view;
+            synchronized (db) { view = exam.view(db, me); }
+            json(x, 200, view);
+            return;
+        }
+
+        if (path.equals("/api/meet/poll") && !post) {
+            String room = sanitizeRoom(q.getOrDefault("room", ""));
+            long after = q.containsKey("after") ? Long.parseLong(q.get("after").trim()) : 0L;
+            if (room.isEmpty()) throw new Fail(400, "Xona kodi kerak");
+            var list = meetRooms.get(room);
+            var msgs = new ArrayList<>();
+            long maxId = after;
+            if (list != null) {
+                for (MeetMsg m : list) {
+                    if (m.id > after && m.fromId != me.id) {
+                        msgs.add(Json.obj(
+                                "id", m.id,
+                                "fromId", m.fromId,
+                                "fromName", m.fromName,
+                                "type", m.type,
+                                "payload", m.payload
+                        ));
+                    }
+                    if (m.id > maxId) maxId = m.id;
+                }
+            }
+            json(x, 200, Json.obj("ok", true, "lastId", maxId, "messages", msgs));
+            return;
+        }
+
+        if (path.startsWith("/media/")) {
+            String file = Paths.get(path.substring(7)).getFileName().toString();
+            synchronized (db) {
+                boolean ok = file.equals(db.homeVideo) || db.lessons.values().stream()
+                        .anyMatch(l -> file.equals(l.video));
+                if (!ok) throw new Fail(404, "Topilmadi");
+            }
+            media(x, file);
+            return;
+        }
+
+        if (path.equals("/api/verify") && !post) {
+            String queryId = q.getOrDefault("id", "").trim().toUpperCase();
+            if (queryId.isEmpty()) throw new Fail(400, "Sertifikat ID kiriting");
+            Map<String, Object> res = null;
+            synchronized (db) {
+                for (Store.User u : db.users.values()) {
+                    if (!"STUDENT".equals(u.role)) continue;
+                    for (Integer cid : u.courses) {
+                        Store.Course c = db.courses.get(cid);
+                        Integer score = u.scores.get(cid);
+                        if (c == null || score == null || score < Certificate.PASS || !allLessonsCompleted(u, cid)) continue;
+                        String certId = Store.buildCertId(db, u, c);
+                        if (certId.equalsIgnoreCase(queryId)) {
+                            String dateStr = (u.scoreDates != null && u.scoreDates.get(cid) != null)
+                                    ? u.scoreDates.get(cid) : LocalDate.now().toString();
+                            res = Json.obj(
+                                    "valid", true,
+                                    "certId", certId,
+                                    "pdfUrl", requestBaseUrl(x) + "/cert?id=" + certId,
+                                    "student", u.name,
+                                    "course", c.title,
+                                    "score", score,
+                                    "grade", Certificate.grade(score),
+                                    "date", dateStr
+                            );
+                            break;
+                        }
+                    }
+                    if (res != null) break;
+                }
+            }
+            if (res == null) throw new Fail(404, "Bunday sertifikat topilmadi yoki hali tasdiqlanmagan");
+            json(x, 200, res);
+            return;
+        }
+
+        if (path.equals("/api/export/csv") && !post) {
+            if (!staff) throw new Fail(403, "Ruxsat yo‘q");
+            int cid = q.containsKey("course") ? num(q, "course") : 0;
+            String csv = buildCsvExport(cid);
+            synchronized (db) {
+                db.addAudit(me, "CSV_EXPORT", "Kurs ID: " + cid);
+                db.save();
+            }
+            x.getResponseHeaders().set("Content-Disposition", "attachment; filename=\"topschool-hisobot.csv\"");
+            send(x, 200, "text/csv; charset=utf-8", csv.getBytes(UTF_8));
+            return;
+        }
+
+        if (path.equals("/api/certificate")) {
+            byte[] pdf;
+            int uid, cid;
+            String certCode;
+            synchronized (db) {
+                uid = staff && q.containsKey("user") ? num(q, "user") : me.id;
+                cid = num(q, "course");
+                Store.User u = db.users.get(uid);
+                Store.Course c = db.courses.get(cid);
+                if (u == null || c == null) throw new Fail(404, "Ma’lumot topilmadi");
+                if (!allLessonsCompleted(u, cid)) {
+                    throw new Fail(403, "Avval yo‘nalishdagi barcha darslarni tugating");
+                }
+                Integer score = u.scores.get(cid);
+                if (score == null || score < Certificate.PASS) {
+                    throw new Fail(403, "Yakuniy testdan o‘tmagansiz (o‘tish bali: " + Certificate.PASS + "%)");
+                }
+                certCode = (c.certCode != null && !c.certCode.isBlank()) ? c.certCode.toLowerCase() : ("c" + cid);
+                pdf = Certificate.pdf(db, u, c, requestBaseUrl(x));
+                db.addAudit(me, "CERT_DOWNLOAD", u.name + " — " + c.title + " (" + score + "%)");
+                db.save();
+            }
+            String filename = "sertifikat-" + certCode + "-" + uid + "-" + cid + ".pdf";
+            x.getResponseHeaders().set("Content-Disposition", "attachment; filename=\"" + filename + "\"");
+            send(x, 200, "application/pdf", pdf);
+            return;
+        }
+
+        if (path.equals("/api/state") && !post) {
+            state(x, me);
+            return;
+        }
+        if (!post) throw new Fail(404, "Topilmadi");
+
+        if (path.equals("/api/logout")) {
+            String tok = token(x);
+            if (tok != null) sessions.remove(tok);
+            ok(x);
+            return;
+        }
+
+        if (path.equals("/api/backup")) {
+            if (!staff || teacher) throw new Fail(403, "Ruxsat yo‘q");
+            Path p;
+            synchronized (db) {
+                p = db.backupNow();
+                db.addAudit(me, "BACKUP", p.getFileName().toString());
+                db.save();
+            }
+            json(x, 200, Json.obj("ok", true, "file", p.getFileName().toString()));
+            return;
+        }
+
+        if (path.equals("/api/upload")) {
+            if (!staff) throw new Fail(403, "Ruxsat yo‘q");
+            upload(x, q, owner, me);
+            return;
+        }
+
+        Map<String, String> f = params(new String(x.getRequestBody().readNBytes(500_000), UTF_8));
+
+        if (path.equals("/api/meet/signal")) {
+            String room = sanitizeRoom(need(f, "room"));
+            String type = need(f, "type");
+            String payload = f.getOrDefault("payload", "");
+            var list = meetRooms.computeIfAbsent(room, k -> new CopyOnWriteArrayList<>());
+            long id = meetSeq.getAndIncrement();
+            list.add(new MeetMsg(id, room, me.id, me.name, type, payload));
+            while (list.size() > 200) list.remove(0);
+            json(x, 200, Json.obj("ok", true, "id", id));
+            return;
+        }
+
+        if (path.equals("/api/lesson/complete")) {
+            int lessonId = num(f, "lesson");
+            synchronized (db) {
+                Store.Lesson l = db.lessons.get(lessonId);
+                if (l == null) throw new Fail(404, "Dars topilmadi");
+                if (me.courses == null) me.courses = new LinkedHashSet<>();
+                me.courses.add(l.courseId);
+                if (me.completedLessons == null) me.completedLessons = new HashSet<>();
+                me.completedLessons.add(lessonId);
+                db.addAudit(me, "LESSON_DONE", l.title);
+                db.save();
+            }
+            ok(x);
+            return;
+        }
+
+        if (path.equals("/api/assignment/submit")) {
+            int aid = num(f, "assignment");
+            String answer = need(f, "answer");
+            String link = f.getOrDefault("link", "").trim();
+            synchronized (db) {
+                Store.Assignment a = db.assignments.get(aid);
+                if (a == null) throw new Fail(404, "Vazifa topilmadi");
+                if (!staff && !me.courses.contains(a.courseId)) {
+                    throw new Fail(403, "Bu yo‘nalishga biriktirilmagansiz");
+                }
+                String key = aid + "|" + me.id;
+                Store.Submission sub = db.submissions.getOrDefault(key, new Store.Submission());
+                if (sub.id == 0) sub.id = db.nextId++;
+                sub.assignmentId = aid;
+                sub.studentId = me.id;
+                sub.answer = answer;
+                sub.link = link;
+                sub.updatedAt = LocalDate.now().toString();
+                db.submissions.put(key, sub);
+                db.addAudit(me, "TASK_SUBMIT", a.title);
+                db.save();
+            }
+            ok(x);
+            return;
+        }
+
+        if (path.equals("/api/ai")) {
+            var lessons = new StringBuilder();
+            synchronized (db) {
+                db.lessons.values().stream()
+                        .filter(l -> staff || me.courses.contains(l.courseId))
+                        .forEach(l -> lessons.append("- ").append(l.title).append(": ").append(l.text).append('\n'));
+            }
+            String answer = Ai.ask(me, Ai.cut(lessons.toString(), 6000), f);
+            synchronized (db) {
+                if (!staff && exam.active(db, me.id) != null) {
+                    throw new Fail(403, "Imtihon vaqtida yordam yopiq");
+                }
+            }
+            json(x, 200, Json.obj("answer", answer));
+            return;
+        }
+
+        if (path.startsWith("/api/exam/")) {
+            synchronized (db) {
+                if (!staff && path.equals("/api/exam/start")) {
+                    int courseId = num(f, "course");
+                    if (!me.courses.contains(courseId)) {
+                        throw new Fail(403, "Bu yo‘nalishga biriktirilmagansiz");
+                    }
+                    if (!allLessonsCompleted(me, courseId)) {
+                        throw new Fail(403, "Yakuniy testni topshirish uchun avval barcha darslarni tugating");
+                    }
+                }
+                exam.action(path, db, me, f);
+                if (path.equals("/api/exam/start")) {
+                    db.addAudit(me, "EXAM_START", "Kurs ID: " + f.get("course"));
+                    String currentToken = token(x);
+                    sessions.entrySet().removeIf(e -> e.getValue() == me.id && !e.getKey().equals(currentToken));
+                } else if (path.equals("/api/exam/finish")) {
+                    db.addAudit(me, "EXAM_FINISH", "Yakunlandi");
+                }
+                db.save();
+            }
+            ok(x);
+            return;
+        }
+
+        synchronized (db) {
+            if (path.equals("/api/password")) {
+                if (!staff) throw new Fail(403, "Parolni administrator almashtiradi");
+                Store.setPassword(me, password(f));
+                db.addAudit(me, "PASSWORD_CHANGE", "Parol yangilandi");
+            } else {
+                if (!staff) throw new Fail(403, "Student faqat darslarni ko‘ra oladi");
+                switch (path) {
+                    case "/api/user/add" -> {
+                        if (teacher) throw new Fail(403, "O‘qituvchi akkaunt yarata olmaydi");
+                        String role = need(f, "role");
+                        if (!role.equals("STUDENT") && !(owner && (role.equals("ADMIN") || role.equals("TEACHER")))) {
+                            throw new Fail(403, "Bu turdagi akkaunt ocha olmaysiz");
+                        }
+                        String login = need(f, "login");
+                        if (db.findLogin(login) != null) throw new Fail(400, "Bu login band");
+                        Store.User u = db.addUser(login, need(f, "name"), role, password(f));
+                        u.courses.addAll(ids(f.get("courses")));
+                        db.addAudit(me, "USER_ADD", u.name + " (" + role + ")");
+                    }
+                    case "/api/user/edit" -> {
+                        if (teacher) throw new Fail(403, "O‘qituvchi akkauntlarni tahrirlay olmaydi");
+                        Store.User u = target(f, owner);
+                        u.courses.clear();
+                        u.courses.addAll(ids(f.get("courses")));
+                        if (!f.getOrDefault("password", "").isEmpty()) {
+                            Store.setPassword(u, password(f));
+                            sessions.values().removeIf(id -> id == u.id);
+                        }
+                        db.addAudit(me, "USER_EDIT", u.name);
+                    }
+                    case "/api/user/delete" -> {
+                        if (teacher) throw new Fail(403, "O‘qituvchi akkaunt o‘chira olmaydi");
+                        Store.User u = target(f, owner);
+                        if ("OWNER".equals(u.role)) {
+                            throw new Fail(403, "Owner akkauntini o‘chirish mumkin emas");
+                        }
+                        db.users.remove(u.id);
+                        sessions.values().removeIf(id -> id == u.id);
+                        db.attendance.keySet().removeIf(k -> k.endsWith("|" + u.id));
+                        db.submissions.keySet().removeIf(k -> k.endsWith("|" + u.id));
+                        db.addAudit(me, "USER_DELETE", u.name);
+                    }
+                    case "/api/course/add" -> {
+                        if (!owner) throw new Fail(403, "Faqat owner");
+                        Store.Course c = db.addCourse(need(f, "title"), "📚");
+                        String code = f.getOrDefault("code", "").trim().toUpperCase();
+                        if (!code.isEmpty()) c.certCode = code;
+                        db.addAudit(me, "COURSE_ADD", c.title);
+                    }
+                    case "/api/lesson/delete" -> {
+                        int lid = num(f, "id");
+                        Store.Lesson l = db.lessons.remove(lid);
+                        if (l != null) {
+                            delete(l.video);
+                            db.users.values().forEach(u -> {
+                                if (u.completedLessons != null) u.completedLessons.remove(lid);
+                            });
+                            exam.generateForCourse(db, l.courseId);
+                            db.addAudit(me, "LESSON_DELETE", l.title);
+                        }
+                    }
+                    case "/api/assignment/add" -> {
+                        int cid = num(f, "course");
+                        if (!db.courses.containsKey(cid)) throw new Fail(404, "Kurs topilmadi");
+                        var a = new Store.Assignment();
+                        a.id = db.nextId++;
+                        a.courseId = cid;
+                        a.title = need(f, "title");
+                        a.description = need(f, "description");
+                        a.dueDate = f.getOrDefault("dueDate", "").trim();
+                        db.assignments.put(a.id, a);
+                        db.addAudit(me, "TASK_ADD", a.title);
+                    }
+                    case "/api/assignment/delete" -> {
+                        int aid = num(f, "id");
+                        Store.Assignment a = db.assignments.remove(aid);
+                        db.submissions.keySet().removeIf(k -> k.startsWith(aid + "|"));
+                        db.addAudit(me, "TASK_DELETE", a != null ? a.title : "ID:" + aid);
+                    }
+                    case "/api/assignment/review" -> {
+                        int aid = num(f, "assignment");
+                        int sid = num(f, "student");
+                        int grade = num(f, "grade");
+                        if (grade < 0 || grade > 100) throw new Fail(400, "Baho 0 dan 100 gacha bo‘ladi");
+                        Store.Submission sub = db.submissions.get(aid + "|" + sid);
+                        if (sub == null) throw new Fail(404, "Topshiriq topilmadi");
+                        sub.grade = grade;
+                        sub.feedback = f.getOrDefault("feedback", "").trim();
+                        Store.User stUser = db.users.get(sid);
+                        db.addAudit(me, "TASK_GRADE", (stUser != null ? stUser.name : "ID:" + sid) + " -> " + grade + "/100");
+                    }
+                    case "/api/attendance" -> {
+                        Store.User u = student(f);
+                        String date = LocalDate.parse(need(f, "date")).toString();
+                        String status = Store.normalizeAttendance(f.getOrDefault("status", f.get("present")));
+                        if (status == null) throw new Fail(400, "Davomat holati noto‘g‘ri");
+                        db.attendance.put(num(f, "course") + "|" + date + "|" + u.id, status);
+                        db.addAudit(me, "ATTENDANCE", u.name + " (" + date + "): " + status);
+                    }
+                    case "/api/score" -> {
+                        Store.User u = student(f);
+                        int score = num(f, "score");
+                        if (score < 0 || score > 100) throw new Fail(400, "Ball 0 dan 100 gacha bo‘ladi");
+                        int cid = num(f, "course");
+                        if (u.scores == null) u.scores = new HashMap<>();
+                        if (u.scoreDates == null) u.scoreDates = new HashMap<>();
+                        u.scores.put(cid, score);
+                        u.scoreDates.put(cid, LocalDate.now().toString());
+                        Store.Course c = db.courses.get(cid);
+                        db.addAudit(me, "SCORE_SET", u.name + " — " + (c != null ? c.title : "Kurs #" + cid) + ": " + score);
+                    }
+                    default -> throw new Fail(404, "Topilmadi");
+                }
+            }
+            db.save();
+            db.backupIfNeeded(10 * 60 * 1000L);
+        }
+        ok(x);
+    }
+
+    static String sanitizeRoom(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim().toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_-]", "");
+        return s.length() > 40 ? s.substring(0, 40) : s;
+    }
+
+    static boolean allLessonsCompleted(Store.User u, int courseId) {
+        List<Integer> ids = db.lessons.values().stream()
+                .filter(l -> l.courseId == courseId)
+                .map(l -> l.id)
+                .toList();
+        if (ids.isEmpty()) return false;
+        Set<Integer> done = u.completedLessons != null ? u.completedLessons : Set.of();
+        return done.containsAll(ids);
+    }
+
+    static String buildCsvExport(int filterCourseId) {
+        var sb = new StringBuilder();
+        sb.append("Kurs,Sana,Talaba,Login,Holat,Ball\n");
+        synchronized (db) {
+            for (var e : db.attendance.entrySet()) {
+                String[] p = e.getKey().split("\\|");
+                if (p.length != 3) continue;
+                int cid = Integer.parseInt(p[0]);
+                if (filterCourseId > 0 && cid != filterCourseId) continue;
+                String date = p[1];
+                int uid = Integer.parseInt(p[2]);
+                Store.Course c = db.courses.get(cid);
+                Store.User u = db.users.get(uid);
+                if (c == null || u == null) continue;
+                Integer sc = u.scores != null ? u.scores.get(cid) : null;
+                sb.append('"').append(c.title.replace("\"", "\"\"")).append("\",")
+                        .append('"').append(date).append("\",")
+                        .append('"').append(u.name.replace("\"", "\"\"")).append("\",")
+                        .append('"').append(u.login.replace("\"", "\"\"")).append("\",")
+                        .append('"').append(e.getValue()).append("\",")
+                        .append(sc != null ? sc : "").append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    static void state(HttpExchange x, Store.User me) throws Exception {
+        boolean owner = "OWNER".equals(me.role);
+        boolean teacher = "TEACHER".equals(me.role);
+        boolean staff = owner || "ADMIN".equals(me.role) || teacher;
+
+        Map<String, Object> payload;
+        synchronized (db) {
+            var courseList = new ArrayList<>();
+            for (Store.Course c : db.courses.values()) {
+                boolean mine = staff || (me.courses != null && me.courses.contains(c.id));
+                int totalLessons = (int) db.lessons.values().stream().filter(l -> l.courseId == c.id).count();
+                int completedLessons = (int) db.lessons.values().stream()
+                        .filter(l -> l.courseId == c.id && me.completedLessons != null && me.completedLessons.contains(l.id))
+                        .count();
+                courseList.add(Json.obj(
+                        "id", c.id,
+                        "title", c.title,
+                        "icon", c.icon,
+                        "certCode", c.certCode,
+                        "hasCertTemplate", c.certTemplate != null && !c.certTemplate.isBlank(),
+                        "mine", mine,
+                        "totalLessons", totalLessons,
+                        "completedLessons", completedLessons
+                ));
+            }
+
+            var lessonList = new ArrayList<>();
+            for (Store.Lesson l : db.lessons.values()) {
+                boolean canSee = staff || (me.courses != null && me.courses.contains(l.courseId));
+                if (!canSee) continue;
+                boolean completed = me.completedLessons != null && me.completedLessons.contains(l.id);
+                lessonList.add(Json.obj(
+                        "id", l.id,
+                        "course", l.courseId,
+                        "title", l.title,
+                        "text", l.text,
+                        "video", l.video,
+                        "completed", completed
+                ));
+            }
+
+            var assignmentList = new ArrayList<>();
+            for (Store.Assignment a : db.assignments.values()) {
+                boolean canSee = staff || (me.courses != null && me.courses.contains(a.courseId));
+                if (!canSee) continue;
+                assignmentList.add(Json.obj(
+                        "id", a.id,
+                        "course", a.courseId,
+                        "title", a.title,
+                        "description", a.description,
+                        "dueDate", a.dueDate
+                ));
+            }
+
+            var submissionList = new ArrayList<>();
+            for (Store.Submission sub : db.submissions.values()) {
+                Store.Assignment a = db.assignments.get(sub.assignmentId);
+                if (a == null) continue;
+                boolean canSee = staff || sub.studentId == me.id;
+                if (!canSee) continue;
+                submissionList.add(Json.obj(
+                        "id", sub.id,
+                        "assignment", sub.assignmentId,
+                        "student", sub.studentId,
+                        "answer", sub.answer,
+                        "link", sub.link,
+                        "updatedAt", sub.updatedAt,
+                        "grade", sub.grade,
+                        "feedback", sub.feedback
+                ));
+            }
+
+            var userList = new ArrayList<>();
+            for (Store.User u : db.users.values()) {
+                if (!staff && u.id != me.id) continue;
+                userList.add(Json.obj(
+                        "id", u.id,
+                        "login", u.login,
+                        "name", u.name,
+                        "role", u.role,
+                        "courses", new ArrayList<>(u.courses != null ? u.courses : Set.of()),
+                        "completedLessons", new ArrayList<>(u.completedLessons != null ? u.completedLessons : Set.of()),
+                        "scores", u.scores != null ? u.scores : Map.of(),
+                        "scoreDates", u.scoreDates != null ? u.scoreDates : Map.of()
+                ));
+            }
+
+            // 3000-4000 talaba bo'lganda ham davomatni tez hisoblash uchun [courseId|studentId] -> int[3] {total, present, absent}
+            Map<String, int[]> attStatsMap = new HashMap<>();
+            for (var entry : db.attendance.entrySet()) {
+                String[] p = entry.getKey().split("\\|");
+                if (p.length == 3) {
+                    String st = Store.normalizeAttendance(entry.getValue());
+                    if (st != null) {
+                        int[] arr = attStatsMap.computeIfAbsent(p[0] + "|" + p[2], k -> new int[3]);
+                        arr[0]++;
+                        if ("PRESENT".equals(st)) arr[1]++;
+                        else if ("ABSENT".equals(st)) arr[2]++;
+                    }
+                }
+            }
+
+            int totalStudents = 0;
+            int nbRiskCount = 0;
+            int attTotal = 0;
+            int attPresent = 0;
+            int scoreSum = 0;
+            int scoreCount = 0;
+            int certEligibleCount = 0;
+
+            for (Store.User u : db.users.values()) {
+                if (!"STUDENT".equals(u.role)) continue;
+                totalStudents++;
+                boolean userHasNbRisk = false;
+                for (Integer cid : (u.courses != null ? u.courses : Set.<Integer>of())) {
+                    int[] arr = attStatsMap.get(cid + "|" + u.id);
+                    if (arr != null) {
+                        int cTot = arr[0];
+                        int cPres = arr[1];
+                        int cAbs = arr[2];
+                        attTotal += cTot;
+                        attPresent += cPres;
+                        if (cTot > 0 && (cAbs * 100.0 / cTot) >= 25.0) {
+                            userHasNbRisk = true;
+                        }
+                    }
+                    Integer sc = u.scores != null ? u.scores.get(cid) : null;
+                    if (sc != null) {
+                        scoreSum += sc;
+                        scoreCount++;
+                        if (sc >= Certificate.PASS && allLessonsCompleted(u, cid)) {
+                            certEligibleCount++;
+                        }
+                    }
+                }
+                if (userHasNbRisk) nbRiskCount++;
+            }
+
+            Integer avgAttendancePct = attTotal > 0 ? (int) Math.round((attPresent * 100.0) / attTotal) : null;
+            Integer avgScore = scoreCount > 0 ? (int) Math.round((scoreSum * 1.0) / scoreCount) : null;
+
+            var logs = new ArrayList<>();
+            if (staff && db.auditLogs != null) {
+                for (Store.AuditEntry e : db.auditLogs.stream().limit(30).toList()) {
+                    logs.add(Json.obj(
+                            "time", e.time,
+                            "actor", e.actor,
+                            "role", e.role,
+                            "action", e.action,
+                            "detail", e.detail
+                    ));
+                }
+            }
+
+            Map<String, Object> meMap = Json.obj(
+                    "id", me.id,
+                    "login", me.login,
+                    "name", me.name,
+                    "role", me.role,
+                    "courses", new ArrayList<>(me.courses != null ? me.courses : Set.of()),
+                    "completedLessons", new ArrayList<>(me.completedLessons != null ? me.completedLessons : Set.of()),
+                    "scores", me.scores != null ? me.scores : Map.of(),
+                    "scoreDates", me.scoreDates != null ? me.scoreDates : Map.of()
+            );
+
+            Map<String, Object> statsMap = Json.obj(
+                    "totalStudents", totalStudents,
+                    "totalCourses", db.courses.size(),
+                    "avgAttendancePct", avgAttendancePct,
+                    "nbRiskCount", nbRiskCount,
+                    "avgScore", avgScore,
+                    "certEligibleCount", certEligibleCount
+            );
+
+            payload = Json.obj(
+                    "me", meMap,
+                    "today", LocalDate.now().toString(),
+                    "pass", Certificate.PASS,
+                    "homeVideo", db.homeVideo,
+                    "courses", courseList,
+                    "lessons", lessonList,
+                    "assignments", assignmentList,
+                    "submissions", submissionList,
+                    "users", userList,
+                    "attendance", db.attendance,
+                    "stats", statsMap,
+                    "auditLogs", logs
+            );
+        }
+        json(x, 200, payload);
+    }
+
+    static Store.User current(HttpExchange x) throws Exception {
+        String tok = token(x);
+        if (tok == null) return null;
+        Integer uid = sessions.get(tok);
+        if (uid == null) return null;
+        synchronized (db) {
+            return db.users.get(uid);
+        }
+    }
+
+    static String token(HttpExchange x) {
+        String cookie = x.getRequestHeaders().getFirst("Cookie");
+        if (cookie == null) return null;
+        for (String part : cookie.split(";")) {
+            String[] kv = part.trim().split("=", 2);
+            if (kv.length == 2 && kv[0].equals("sid")) return kv[1];
+        }
+        return null;
+    }
+
+    static void login(HttpExchange x) throws Exception {
+        String ip = x.getRemoteAddress().getAddress().getHostAddress();
+        long now = System.currentTimeMillis();
+        long[] fArr = fails.get(ip);
+        if (fArr != null && fArr[0] >= 5 && now - fArr[1] < 60_000) {
+            throw new Fail(429, "Ko‘p urinish. 1 daqiqa kuting");
+        }
+        Map<String, String> f = params(new String(x.getRequestBody().readNBytes(10_000), UTF_8));
+        String login = need(f, "login");
+        String pass = need(f, "password");
+        Store.User u;
+        synchronized (db) {
+            u = db.findLogin(login);
+            if (u == null || u.hash == null || u.salt == null || !MessageDigest.isEqual(u.hash, Store.hash(pass, u.salt))) {
+                long[] next = fArr == null || now - fArr[1] >= 60_000 ? new long[]{1, now} : new long[]{fArr[0] + 1, now};
+                fails.put(ip, next);
+                throw new Fail(401, "Login yoki parol noto‘g‘ri");
+            }
+            fails.remove(ip);
+            db.addAudit(u, "LOGIN", ip);
+            db.save();
+        }
+        String sid = Store.randomText(24);
+        sessions.put(sid, u.id);
+        x.getResponseHeaders().add("Set-Cookie", "sid=" + sid + "; HttpOnly; Path=/; SameSite=Lax");
+        ok(x);
+    }
+
+    static void upload(HttpExchange x, Map<String, String> q, boolean owner, Store.User me) throws Exception {
+        String kind = q.getOrDefault("kind", "");
+        String rawName = q.getOrDefault("filename", "file.bin");
+        String cleanName = Paths.get(rawName).getFileName().toString().replaceAll("[^a-zA-Z0-9._-]", "_");
+        if (cleanName.isBlank()) cleanName = "file.bin";
+        String stored = System.currentTimeMillis() + "_" + Store.randomText(6) + "_" + cleanName;
+        Path target = Store.UPLOADS.resolve(stored).normalize();
+        if (!target.startsWith(Store.UPLOADS.normalize())) {
+            throw new Fail(400, "Fayl nomi noto‘g‘ri");
+        }
+        try (InputStream in = x.getRequestBody()) {
+            Files.copy(in, target, StandardCopyOption.REPLACE_EXISTING);
+        }
+        synchronized (db) {
+            switch (kind) {
+                case "home" -> {
+                    if (!owner) throw new Fail(403, "Faqat owner");
+                    delete(db.homeVideo);
+                    db.homeVideo = stored;
+                    db.addAudit(me, "UPLOAD_HOME", stored);
+                }
+                case "logo" -> {
+                    if (!owner) throw new Fail(403, "Faqat owner");
+                    delete(db.logo);
+                    db.logo = stored;
+                    db.addAudit(me, "UPLOAD_LOGO", stored);
+                }
+                case "certificate" -> {
+                    if (!owner) throw new Fail(403, "Faqat owner");
+                    delete(db.certBackground);
+                    db.certBackground = stored;
+                    db.addAudit(me, "UPLOAD_CERT_BG", stored);
+                }
+                case "course_cert" -> {
+                    if (!owner) throw new Fail(403, "Faqat owner");
+                    int cid = num(q, "course");
+                    Store.Course c = db.courses.get(cid);
+                    if (c == null) throw new Fail(404, "Kurs topilmadi");
+                    delete(c.certTemplate);
+                    c.certTemplate = stored;
+                    db.addAudit(me, "UPLOAD_COURSE_CERT", c.title);
+                }
+                case "lesson" -> {
+                    int cid = num(q, "course");
+                    if (!db.courses.containsKey(cid)) throw new Fail(404, "Kurs topilmadi");
+                    var l = new Store.Lesson();
+                    l.id = db.nextId++;
+                    l.courseId = cid;
+                    l.title = need(q, "title");
+                    l.text = q.getOrDefault("text", "");
+                    l.video = stored;
+                    db.lessons.put(l.id, l);
+                    for (Store.User u : db.users.values()) {
+                        if (u.courses == null) u.courses = new LinkedHashSet<>();
+                        u.courses.add(cid);
+                    }
+                    exam.generateForCourse(db, cid);
+                    db.addAudit(me, "LESSON_ADD", l.title);
+                }
+                default -> throw new Fail(400, "Noma’lum yuklash turi");
+            }
+            db.save();
+        }
+        ok(x);
+    }
+
+    static void media(HttpExchange x, String file) throws Exception {
+        Path p = Store.UPLOADS.resolve(Paths.get(file).getFileName().toString()).normalize();
+        if (!p.startsWith(Store.UPLOADS.normalize()) || !Files.exists(p) || !Files.isRegularFile(p)) {
+            throw new Fail(404, "Fayl topilmadi");
+        }
+        String lower = p.getFileName().toString().toLowerCase();
+        String mime = lower.endsWith(".png") ? "image/png"
+                : (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) ? "image/jpeg"
+                : lower.endsWith(".webp") ? "image/webp"
+                : lower.endsWith(".webm") ? "video/webm"
+                : lower.endsWith(".mov") ? "video/quicktime"
+                : "video/mp4";
+
+        long total = Files.size(p);
+        Headers respHeaders = x.getResponseHeaders();
+        respHeaders.set("Content-Type", mime);
+        respHeaders.set("Accept-Ranges", "bytes");
+
+        String rangeHeader = x.getRequestHeaders().getFirst("Range");
+        long start = 0;
+        long end = total - 1;
+        boolean partial = false;
+
+        if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+            partial = true;
+            String spec = rangeHeader.substring("bytes=".length()).split(",")[0].trim();
+            int dash = spec.indexOf('-');
+            if (dash >= 0) {
+                String sPart = spec.substring(0, dash).trim();
+                String ePart = spec.substring(dash + 1).trim();
+                if (!sPart.isEmpty()) {
+                    start = Long.parseLong(sPart);
+                    end = ePart.isEmpty() ? (total - 1) : Math.min(Long.parseLong(ePart), total - 1);
+                } else if (!ePart.isEmpty()) {
+                    long suffix = Long.parseLong(ePart);
+                    start = Math.max(0, total - suffix);
+                    end = total - 1;
+                }
+            }
+            if (start < 0 || start >= total || start > end) {
+                respHeaders.set("Content-Range", "bytes */" + total);
+                x.sendResponseHeaders(416, -1);
+                x.close();
+                return;
+            }
+        }
+
+        long contentLength = end - start + 1;
+        if (partial) {
+            respHeaders.set("Content-Range", "bytes " + start + "-" + end + "/" + total);
+            x.sendResponseHeaders(206, contentLength);
+        } else {
+            x.sendResponseHeaders(200, contentLength);
+        }
+
+        if ("HEAD".equalsIgnoreCase(x.getRequestMethod())) {
+            x.close();
+            return;
+        }
+
+        try (InputStream in = Files.newInputStream(p); OutputStream out = x.getResponseBody()) {
+            long skipped = 0;
+            while (skipped < start) {
+                long n = in.skip(start - skipped);
+                if (n <= 0) break;
+                skipped += n;
+            }
+            byte[] buf = new byte[65536];
+            long remaining = contentLength;
+            while (remaining > 0) {
+                int toRead = (int) Math.min(buf.length, remaining);
+                int read = in.read(buf, 0, toRead);
+                if (read < 0) break;
+                out.write(buf, 0, read);
+                remaining -= read;
+            }
+            out.flush();
+        } finally {
+            x.close();
+        }
+    }
+
+    static void staticFile(HttpExchange x, String name, String mime) throws Exception {
+        Path webRoot = Path.of("web").normalize();
+        Path p = webRoot.resolve(Paths.get(name).getFileName().toString()).normalize();
+        if (!p.startsWith(webRoot) || !Files.exists(p) || !Files.isRegularFile(p)) {
+            throw new Fail(404, "Sahifa topilmadi");
+        }
+        send(x, 200, mime, Files.readAllBytes(p));
+    }
+
+    static void icon(HttpExchange x) throws Exception {
+        BufferedImage img = new BufferedImage(128, 128, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = img.createGraphics();
+        g.setColor(new Color(127, 29, 29));
+        g.fillRoundRect(0, 0, 128, 128, 28, 28);
+        g.setColor(Color.WHITE);
+        g.setFont(new Font("SansSerif", Font.BOLD, 48));
+        g.drawString("TS", 30, 80);
+        g.dispose();
+        var out = new ByteArrayOutputStream();
+        ImageIO.write(img, "png", out);
+        send(x, 200, "image/png", out.toByteArray());
+    }
+
+    static void delete(String file) {
+        if (file == null || file.isBlank()) return;
+        try {
+            Path p = Store.UPLOADS.resolve(Paths.get(file).getFileName().toString()).normalize();
+            if (p.startsWith(Store.UPLOADS.normalize())) {
+                Files.deleteIfExists(p);
+            }
+        } catch (IOException ignored) { }
+    }
+
+    static Store.User target(Map<String, String> f, boolean owner) {
+        int id = num(f, "id");
+        Store.User u = db.users.get(id);
+        if (u == null) throw new Fail(404, "Foydalanuvchi topilmadi");
+        if ("OWNER".equals(u.role) || (!owner && "ADMIN".equals(u.role))) {
+            throw new Fail(403, "Ruxsat yo‘q");
+        }
+        return u;
+    }
+
+    static Store.User student(Map<String, String> f) {
+        int id = num(f, "user");
+        Store.User u = db.users.get(id);
+        if (u == null) throw new Fail(404, "Talaba topilmadi");
+        return u;
+    }
+
+    static Set<Integer> ids(String raw) {
+        Set<Integer> out = new LinkedHashSet<>();
+        if (raw == null || raw.isBlank()) return out;
+        for (String part : raw.split(",")) {
+            String t = part.trim();
+            if (!t.isEmpty()) out.add(Integer.parseInt(t));
+        }
+        return out;
+    }
+
+    static String need(Map<String, String> m, String key) {
+        String v = m.getOrDefault(key, "").trim();
+        if (v.isEmpty()) throw new Fail(400, key + " maydoni bo‘sh");
+        return v;
+    }
+
+    static String password(Map<String, String> f) {
+        String p = need(f, "password");
+        if (p.length() < 6) throw new Fail(400, "Parol kamida 6 belgi bo‘lsin");
+        return p;
+    }
+
+    static int num(Map<String, String> m, String key) {
+        String v = m.get(key);
+        if (v == null || v.isBlank()) throw new Fail(400, key + " ko‘rsatilmagan");
+        return Integer.parseInt(v.trim());
+    }
+
+    static Map<String, String> params(String raw) throws UnsupportedEncodingException {
+        Map<String, String> map = new LinkedHashMap<>();
+        if (raw == null || raw.isEmpty()) return map;
+        for (String pair : raw.split("&")) {
+            String[] kv = pair.split("=", 2);
+            String k = URLDecoder.decode(kv[0], UTF_8);
+            String v = kv.length == 2 ? URLDecoder.decode(kv[1], UTF_8) : "";
+            map.put(k, v);
+        }
+        return map;
+    }
+
+    static void ok(HttpExchange x) throws IOException {
+        json(x, 200, Json.obj("ok", true));
+    }
+
+    static void json(HttpExchange x, int code, Object obj) throws IOException {
+        send(x, code, "application/json; charset=utf-8", Json.write(obj).getBytes(UTF_8));
+    }
+
+    static void send(HttpExchange x, int code, String mime, byte[] body) throws IOException {
+        x.getResponseHeaders().set("Content-Type", mime);
+        x.sendResponseHeaders(code, body.length);
+        try (OutputStream os = x.getResponseBody()) {
+            os.write(body);
+        }
+    }
+}==================== src/Store.java ====================
+import java.io.*;
+import java.nio.file.*;
+import java.security.SecureRandom;
+import java.security.spec.KeySpec;
+import java.sql.*;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
+
+/** Barcha ma'lumotlar PostgreSQL bazasida doimiy saqlanadi. */
+public class Store implements Serializable {
+    private static final long serialVersionUID = 2L;
+    static final Path DIR = Path.of("data");
+    static final Path UPLOADS = DIR.resolve("uploads");
+    static final Path BACKUPS = Path.of("backups");
+
+    static final String OWNER_PAROL = System.getenv().getOrDefault("OWNER_PASSWORD", "bexruzjon01");
+    static final String DB_URL  = System.getenv().getOrDefault("DB_URL",  "jdbc:postgresql://localhost:5432/topschool");
+    static final String DB_USER = System.getenv().getOrDefault("DB_USER", "topschool_user");
+    static final String DB_PASS = System.getenv().getOrDefault("DB_PASS", "topschool123");
+
+    private transient volatile boolean dirty = false;
+    private transient volatile long lastBackupMillis = 0L;
+
+    public static class User implements Serializable {
+        private static final long serialVersionUID = 2L;
+        int id;
+        String login, name, role;
+        byte[] salt, hash;
+
+        // Kengaytirilgan profil va ota-ona ma'lumotlari
+        String phone = "";
+        String region = "";
+        String district = "";
+        String address = "";
+        String parentName = "";
+        String parentPhone = "";
+        String parentTelegram = "";
+        int streakDays = 0;
+        String lastStudyDate = "";
+
+        // Coin balansi: faqat tasdiqlangan coinlar sarflashga/yechishga tayyor
+        int pendingCoins = 0;
+        int verifiedCoins = 0;
+
+        Set<Integer> courses = new LinkedHashSet<>();
+        Set<Integer> completedLessons = new LinkedHashSet<>();
+        Map<Integer, Integer> scores = new LinkedHashMap<>();
+        Map<Integer, String> scoreDates = new LinkedHashMap<>();
+    }
+
+    public static class Course implements Serializable {
+        private static final long serialVersionUID = 2L;
+        int id;
+        String title, icon;
+        String certTemplate;
+        String certCode;
+    }
+
+    public static class Lesson implements Serializable {
+        private static final long serialVersionUID = 2L;
+        int id, courseId;
+        String title, text, video;
+        String checkQuestion = "";
+        String checkAnswer = "";
+    }
+
+    public static class Assignment implements Serializable {
+        private static final long serialVersionUID = 2L;
+        int id, courseId;
+        String title, description, dueDate;
+        int earlyBonusCoins = 10;
+    }
+
+    public static class Submission implements Serializable {
+        private static final long serialVersionUID = 2L;
+        int id, assignmentId, studentId;
+        String answer, link, updatedAt, feedback;
+        Integer grade;
+        boolean coinAwarded = false;
+    }
+
+    public static class CoinTx implements Serializable {
+        private static final long serialVersionUID = 2L;
+        int id, userId, amount;
+        String status; // PENDING, VERIFIED, REJECTED, SPENT, PENALTY
+        String reason, createdAt;
+    }
+
+    public static class ParentAlert implements Serializable {
+        private static final long serialVersionUID = 2L;
+        int id, studentId;
+        String parentPhone, parentName, channel, message, createdAt;
+        boolean sent;
+    }
+
+    public static class StudentNews implements Serializable {
+        private static final long serialVersionUID = 2L;
+        int id, authorId;
+        String authorName, title, body, status, createdAt;
+        int rewardCoins;
+    }
+
+    public static class Vacancy implements Serializable {
+        private static final long serialVersionUID = 2L;
+        int id;
+        String company, title, location, salary, requirements, status;
+        int minScore;
+    }
+
+    public static class VacancyApplication implements Serializable {
+        private static final long serialVersionUID = 2L;
+        int id, vacancyId, studentId;
+        String note, status, appliedAt;
+    }
+
+    public static class AuditEntry implements Serializable {
+        private static final long serialVersionUID = 2L;
+        String time, actor, role, action, detail;
+    }
+
+    int nextId = 1;
+    int coinRateUzs = 1000; // 1 verified coin = 1000 so'm (Owner sozlaydi)
+    int maxDiscountPct = 25; // Kurs to'loviga maksimal chegirma %
+    final Map<Integer, User> users = new LinkedHashMap<>();
+    final Map<Integer, Course> courses = new LinkedHashMap<>();
+    final Map<Integer, Lesson> lessons = new LinkedHashMap<>();
+    final Map<String, String> attendance = new LinkedHashMap<>();
+    final Map<Integer, Assignment> assignments = new LinkedHashMap<>();
+    final Map<String, Submission> submissions = new LinkedHashMap<>();
+    final List<CoinTx> coinTxs = new ArrayList<>();
+    final List<ParentAlert> parentAlerts = new ArrayList<>();
+    final Map<Integer, StudentNews> newsItems = new LinkedHashMap<>();
+    final Map<Integer, Vacancy> vacancies = new LinkedHashMap<>();
+    final List<VacancyApplication> vacancyApps = new ArrayList<>();
+    final List<AuditEntry> auditLogs = new ArrayList<>();
+    String homeVideo, logo, certBackground;
+
+    static Connection connect() throws SQLException {
+        String envDbUrl = System.getenv("DB_URL");
+        String envDatabaseUrl = System.getenv("DATABASE_URL");
+        String rawUrl = (envDbUrl != null && !envDbUrl.isBlank())
+                ? envDbUrl.trim()
+                : ((envDatabaseUrl != null && !envDatabaseUrl.isBlank()) ? envDatabaseUrl.trim() : DB_URL).trim();
+
+        String envUser = System.getenv("DB_USER");
+        String envPass = System.getenv("DB_PASS");
+
+        String jdbcUrl = rawUrl;
+        String user = (envUser != null && !envUser.isBlank()) ? envUser.trim() : DB_USER;
+        String pass = (envPass != null && !envPass.isBlank()) ? envPass.trim() : DB_PASS;
+
+        if (rawUrl.startsWith("postgres://") || rawUrl.startsWith("postgresql://")) {
+            boolean schemePostgresql = rawUrl.startsWith("postgresql://");
+            String withoutScheme = schemePostgresql
+                    ? rawUrl.substring("postgresql://".length())
+                    : rawUrl.substring("postgres://".length());
+
+            int atIdx = withoutScheme.indexOf('@');
+            if (atIdx > 0) {
+                String userInfo = withoutScheme.substring(0, atIdx);
+                String hostAndDb = withoutScheme.substring(atIdx + 1);
+                int colonIdx = userInfo.indexOf(':');
+                if (colonIdx > 0) {
+                    if (envUser == null || envUser.isBlank()) user = userInfo.substring(0, colonIdx);
+                    if (envPass == null || envPass.isBlank()) pass = userInfo.substring(colonIdx + 1);
+                } else if (envUser == null || envUser.isBlank()) {
+                    user = userInfo;
+                }
+                jdbcUrl = "jdbc:postgresql://" + hostAndDb;
+            } else {
+                jdbcUrl = "jdbc:postgresql://" + withoutScheme;
+            }
+        } else if (!rawUrl.startsWith("jdbc:")) {
+            jdbcUrl = "jdbc:postgresql://" + rawUrl;
+        }
+
+        if (jdbcUrl.contains("render.com") && !jdbcUrl.contains("sslmode=")) {
+            jdbcUrl = jdbcUrl + (jdbcUrl.contains("?") ? "&sslmode=require" : "?sslmode=require");
+        }
+
+        return DriverManager.getConnection(jdbcUrl, user, pass);
+    }
+
+    void markDirty() { this.dirty = true; }
+
+    static String normalizeAttendance(Object raw) {
+        if (raw == null) return null;
+        if (raw instanceof Boolean b) return b ? "PRESENT" : "ABSENT";
+        String s = String.valueOf(raw).trim().toUpperCase();
+        return switch (s) {
+            case "PRESENT", "BOR", "K", "1", "TRUE" -> "PRESENT";
+            case "EXCUSED", "SABABLI", "S", "2" -> "EXCUSED";
+            case "ABSENT", "NB", "YOQ", "YO‘Q", "0", "FALSE" -> "ABSENT";
+            default -> null;
+        };
+    }
+
+    static String buildCertId(Store s, User u, Course c) {
+        String code = (c.certCode != null && !c.certCode.isBlank())
+                ? c.certCode.toUpperCase()
+                : String.format("C%02d", c.id);
+        String dateStr = (u.scoreDates != null && u.scoreDates.get(c.id) != null && !u.scoreDates.get(c.id).isBlank())
+                ? u.scoreDates.get(c.id)
+                : LocalDate.now().toString();
+        String year = dateStr.length() >= 4 ? dateStr.substring(0, 4) : String.valueOf(LocalDate.now().getYear());
+        return "TS-" + year + "-" + code + "-" + String.format("%04d", u.id);
+    }
+
+    void addAudit(User actor, String action, String detail) {
+        if (auditLogs == null) return;
+        var e = new AuditEntry();
+        e.time = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+        e.actor = actor != null ? actor.name + " (@" + actor.login + ")" : "Tizim";
+        e.role = actor != null ? actor.role : "SYSTEM";
+        e.action = action;
+        e.detail = detail;
+        auditLogs.add(0, e);
+        if (auditLogs.size() > 500) {
+            auditLogs.subList(500, auditLogs.size()).clear();
+        }
+        markDirty();
+    }
+
+    void addCoinTx(User u, int amount, String status, String reason) {
+        if (u == null || amount == 0) return;
+        if ("PENDING".equals(status)) {
+            u.pendingCoins = Math.max(0, u.pendingCoins + amount);
+        } else if ("VERIFIED".equals(status)) {
+            u.verifiedCoins = Math.max(0, u.verifiedCoins + amount);
+        } else if ("SPENT".equals(status) || "PENALTY".equals(status)) {
+            u.verifiedCoins = Math.max(0, u.verifiedCoins - Math.abs(amount));
+        }
+        CoinTx tx = new CoinTx();
+        tx.id = nextId++;
+        tx.userId = u.id;
+        tx.amount = amount;
+        tx.status = status;
+        tx.reason = reason;
+        tx.createdAt = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
+        coinTxs.add(0, tx);
+        if (coinTxs.size() > 1000) {
+            coinTxs.subList(1000, coinTxs.size()).clear();
+        }
+        markDirty();
+    }
+
+    void queueParentAlert(User student, String channel, String message) {
+        if (student == null) return;
+        ParentAlert pa = new ParentAlert();
+        pa.id = nextId++;
+        pa.studentId = student.id;
+        pa.parentName = student.parentName != null ? student.parentName : "";
+        pa.parentPhone = student.parentPhone != null ? student.parentPhone : "";
+        pa.channel = channel;
+        pa.message = message;
+        pa.createdAt = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
+        pa.sent = false;
+        parentAlerts.add(0, pa);
+        if (parentAlerts.size() > 500) {
+            parentAlerts.subList(500, parentAlerts.size()).clear();
+        }
+        markDirty();
+    }
+
+    static void initSchema(Connection c) throws SQLException {
+        try (Statement st = c.createStatement()) {
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    id INT PRIMARY KEY,
+                    login VARCHAR(100) UNIQUE NOT NULL,
+                    name VARCHAR(200) NOT NULL,
+                    role VARCHAR(30) NOT NULL,
+                    salt BYTEA NOT NULL,
+                    hash BYTEA NOT NULL,
+                    phone VARCHAR(40) DEFAULT '',
+                    region VARCHAR(100) DEFAULT '',
+                    district VARCHAR(100) DEFAULT '',
+                    address TEXT DEFAULT '',
+                    parent_name VARCHAR(200) DEFAULT '',
+                    parent_phone VARCHAR(40) DEFAULT '',
+                    parent_telegram VARCHAR(100) DEFAULT '',
+                    streak_days INT DEFAULT 0,
+                    last_study_date VARCHAR(32) DEFAULT '',
+                    pending_coins INT DEFAULT 0,
+                    verified_coins INT DEFAULT 0
+                )
+            """);
+            for (String alter : List.of(
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(40) DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS region VARCHAR(100) DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS district VARCHAR(100) DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS address TEXT DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS parent_name VARCHAR(200) DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS parent_phone VARCHAR(40) DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS parent_telegram VARCHAR(100) DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_days INT DEFAULT 0",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_study_date VARCHAR(32) DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS pending_coins INT DEFAULT 0",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS verified_coins INT DEFAULT 0"
+            )) {
+                st.execute(alter);
+            }
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS courses (
+                    id INT PRIMARY KEY,
+                    title VARCHAR(255) NOT NULL,
+                    icon VARCHAR(32),
+                    cert_template TEXT,
+                    cert_code VARCHAR(32)
+                )
+            """);
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS user_courses (
+                    user_id INT REFERENCES users(id) ON DELETE CASCADE,
+                    course_id INT REFERENCES courses(id) ON DELETE CASCADE,
+                    PRIMARY KEY (user_id, course_id)
+                )
+            """);
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS lessons (
+                    id INT PRIMARY KEY,
+                    course_id INT REFERENCES courses(id) ON DELETE CASCADE,
+                    title VARCHAR(255) NOT NULL,
+                    text TEXT,
+                    video TEXT,
+                    check_question TEXT DEFAULT '',
+                    check_answer TEXT DEFAULT ''
+                )
+            """);
+            st.execute("ALTER TABLE lessons ADD COLUMN IF NOT EXISTS check_question TEXT DEFAULT ''");
+            st.execute("ALTER TABLE lessons ADD COLUMN IF NOT EXISTS check_answer TEXT DEFAULT ''");
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS user_completed_lessons (
+                    user_id INT REFERENCES users(id) ON DELETE CASCADE,
+                    lesson_id INT REFERENCES lessons(id) ON DELETE CASCADE,
+                    PRIMARY KEY (user_id, lesson_id)
+                )
+            """);
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS user_scores (
+                    user_id INT REFERENCES users(id) ON DELETE CASCADE,
+                    course_id INT REFERENCES courses(id) ON DELETE CASCADE,
+                    score INT NOT NULL,
+                    score_date VARCHAR(32),
+                    PRIMARY KEY (user_id, course_id)
+                )
+            """);
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS attendance (
+                    course_id INT REFERENCES courses(id) ON DELETE CASCADE,
+                    att_date VARCHAR(32) NOT NULL,
+                    user_id INT REFERENCES users(id) ON DELETE CASCADE,
+                    status VARCHAR(20) NOT NULL,
+                    PRIMARY KEY (course_id, att_date, user_id)
+                )
+            """);
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS assignments (
+                    id INT PRIMARY KEY,
+                    course_id INT REFERENCES courses(id) ON DELETE CASCADE,
+                    title VARCHAR(255) NOT NULL,
+                    description TEXT,
+                    due_date VARCHAR(32),
+                    early_bonus_coins INT DEFAULT 10
+                )
+            """);
+            st.execute("ALTER TABLE assignments ADD COLUMN IF NOT EXISTS early_bonus_coins INT DEFAULT 10");
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS submissions (
+                    id INT PRIMARY KEY,
+                    assignment_id INT REFERENCES assignments(id) ON DELETE CASCADE,
+                    student_id INT REFERENCES users(id) ON DELETE CASCADE,
+                    answer TEXT,
+                    link TEXT,
+                    updated_at VARCHAR(32),
+                    feedback TEXT,
+                    grade INT,
+                    coin_awarded BOOLEAN DEFAULT FALSE,
+                    UNIQUE (assignment_id, student_id)
+                )
+            """);
+            st.execute("ALTER TABLE submissions ADD COLUMN IF NOT EXISTS coin_awarded BOOLEAN DEFAULT FALSE");
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS coin_transactions (
+                    id INT PRIMARY KEY,
+                    user_id INT REFERENCES users(id) ON DELETE CASCADE,
+                    amount INT NOT NULL,
+                    status VARCHAR(32) NOT NULL,
+                    reason TEXT,
+                    created_at VARCHAR(32)
+                )
+            """);
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS parent_alerts (
+                    id INT PRIMARY KEY,
+                    student_id INT REFERENCES users(id) ON DELETE CASCADE,
+                    parent_phone VARCHAR(40),
+                    parent_name VARCHAR(200),
+                    channel VARCHAR(32),
+                    message TEXT,
+                    created_at VARCHAR(32),
+                    sent BOOLEAN DEFAULT FALSE
+                )
+            """);
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS student_news (
+                    id INT PRIMARY KEY,
+                    author_id INT REFERENCES users(id) ON DELETE CASCADE,
+                    author_name VARCHAR(200),
+                    title VARCHAR(255),
+                    body TEXT,
+                    status VARCHAR(32),
+                    created_at VARCHAR(32),
+                    reward_coins INT DEFAULT 0
+                )
+            """);
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS vacancies (
+                    id INT PRIMARY KEY,
+                    company VARCHAR(200),
+                    title VARCHAR(200),
+                    location VARCHAR(200),
+                    salary VARCHAR(120),
+                    requirements TEXT,
+                    status VARCHAR(32),
+                    min_score INT DEFAULT 70
+                )
+            """);
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS vacancy_applications (
+                    id INT PRIMARY KEY,
+                    vacancy_id INT REFERENCES vacancies(id) ON DELETE CASCADE,
+                    student_id INT REFERENCES users(id) ON DELETE CASCADE,
+                    note TEXT,
+                    status VARCHAR(32),
+                    applied_at VARCHAR(32)
+                )
+            """);
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                    id SERIAL PRIMARY KEY,
+                    time VARCHAR(32) NOT NULL,
+                    actor VARCHAR(200),
+                    role VARCHAR(30),
+                    action VARCHAR(80),
+                    detail TEXT
+                )
+            """);
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS settings (
+                    key VARCHAR(100) PRIMARY KEY,
+                    value TEXT
+                )
+            """);
+        }
+    }
+
+    private static void syncSeedUploads() {
+        Path seedUploads = Path.of("seed-data", "uploads");
+        if (!Files.isDirectory(seedUploads)) return;
+        try (var stream = Files.list(seedUploads)) {
+            stream.filter(Files::isRegularFile).forEach(src -> {
+                Path dst = UPLOADS.resolve(src.getFileName());
+                try {
+                    if (!Files.exists(dst) || Files.size(dst) == 0L) {
+                        Files.copy(src, dst, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    }
+                } catch (IOException ignored) { }
+            });
+        } catch (IOException ignored) { }
+    }
+
+    static Store load() throws Exception {
+        Class.forName("org.postgresql.Driver");
+        Files.createDirectories(DIR);
+        Files.createDirectories(UPLOADS);
+        syncSeedUploads();
+        try { Files.createDirectories(BACKUPS); } catch (IOException ignored) { }
+
+        Store s = new Store();
+        try (Connection c = connect()) {
+            initSchema(c);
+
+            boolean hasCoursesOrUsers;
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT (SELECT COUNT(*) FROM users) + (SELECT COUNT(*) FROM courses)")) {
+                rs.next();
+                hasCoursesOrUsers = rs.getInt(1) > 0;
+            }
+
+            if (!hasCoursesOrUsers) {
+                String[][] list = {
+                        {"📱", "SMM", "SMM"},
+                        {"🎯", "Targetolog", "TRG"},
+                        {"💰", "Moliyaviy tushuncha", "FIN"},
+                        {"📊", "Buxgalteriya yo‘nalishi", "ACC"},
+                        {"💻", "Kompyuter savodxonligi", "CMP"},
+                        {"🤖", "Sun’iy intellekt darslari", "AI"},
+                        {"🎨", "Grafik dizaynerlik", "DSN"},
+                        {"📝", "Maqola va tezis yozish ko‘nikmalari", "ART"},
+                        {"🚀", "Sotuv strategiyalari", "SLS"}};
+                for (String[] item : list) {
+                    Course course = s.addCourse(item[1], item[0]);
+                    course.certCode = item[2];
+                }
+                for (Course course : s.courses.values()) {
+                    for (int idx = 1; idx <= 3; idx++) {
+                        Lesson l = new Lesson();
+                        l.id = s.nextId++;
+                        l.courseId = course.id;
+                        l.title = course.title + " — " + idx + "-dars";
+                        l.text = course.title + " yo‘nalishi bo‘yicha " + idx + "-mavzu asosiy tushunchalari va amaliy ko‘rsatmalari.";
+                        l.video = "";
+                        l.checkQuestion = course.title + " bo‘yicha " + idx + "-darsda nima o‘rganildi?";
+                        l.checkAnswer = "Asosiy tushunchalar va amaliyot";
+                        s.lessons.put(l.id, l);
+                    }
+                }
+                if (s.findLogin("owner") == null) {
+                    s.addUser("owner", "Platforma egasi", "OWNER", OWNER_PAROL);
+                }
+                s.save();
+                return s;
+            }
+
+            int maxId = 0;
+
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT id, title, icon, cert_template, cert_code FROM courses ORDER BY id")) {
+                while (rs.next()) {
+                    Course course = new Course();
+                    course.id = rs.getInt("id");
+                    course.title = rs.getString("title");
+                    course.icon = rs.getString("icon");
+                    course.certTemplate = rs.getString("cert_template");
+                    course.certCode = rs.getString("cert_code");
+                    s.courses.put(course.id, course);
+                    maxId = Math.max(maxId, course.id);
+                }
+            }
+
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT * FROM users ORDER BY id")) {
+                while (rs.next()) {
+                    User u = new User();
+                    u.id = rs.getInt("id");
+                    u.login = rs.getString("login");
+                    u.name = rs.getString("name");
+                    u.role = rs.getString("role");
+                    u.salt = rs.getBytes("salt");
+                    u.hash = rs.getBytes("hash");
+                    u.phone = nvl(rs.getString("phone"));
+                    u.region = nvl(rs.getString("region"));
+                    u.district = nvl(rs.getString("district"));
+                    u.address = nvl(rs.getString("address"));
+                    u.parentName = nvl(rs.getString("parent_name"));
+                    u.parentPhone = nvl(rs.getString("parent_phone"));
+                    u.parentTelegram = nvl(rs.getString("parent_telegram"));
+                    u.streakDays = rs.getInt("streak_days");
+                    u.lastStudyDate = nvl(rs.getString("last_study_date"));
+                    u.pendingCoins = rs.getInt("pending_coins");
+                    u.verifiedCoins = rs.getInt("verified_coins");
+                    s.users.put(u.id, u);
+                    maxId = Math.max(maxId, u.id);
+                }
+            }
+
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT user_id, course_id FROM user_courses")) {
+                while (rs.next()) {
+                    User u = s.users.get(rs.getInt("user_id"));
+                    if (u != null) u.courses.add(rs.getInt("course_id"));
+                }
+            }
+
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT * FROM lessons ORDER BY id")) {
+                while (rs.next()) {
+                    Lesson l = new Lesson();
+                    l.id = rs.getInt("id");
+                    l.courseId = rs.getInt("course_id");
+                    l.title = rs.getString("title");
+                    l.text = rs.getString("text");
+                    l.video = rs.getString("video");
+                    l.checkQuestion = nvl(rs.getString("check_question"));
+                    l.checkAnswer = nvl(rs.getString("check_answer"));
+                    s.lessons.put(l.id, l);
+                    maxId = Math.max(maxId, l.id);
+                }
+            }
+
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT user_id, lesson_id FROM user_completed_lessons")) {
+                while (rs.next()) {
+                    User u = s.users.get(rs.getInt("user_id"));
+                    if (u != null) u.completedLessons.add(rs.getInt("lesson_id"));
+                }
+            }
+
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT user_id, course_id, score, score_date FROM user_scores")) {
+                while (rs.next()) {
+                    User u = s.users.get(rs.getInt("user_id"));
+                    if (u != null) {
+                        int cid = rs.getInt("course_id");
+                        u.scores.put(cid, rs.getInt("score"));
+                        u.scoreDates.put(cid, rs.getString("score_date"));
+                    }
+                }
+            }
+
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT course_id, att_date, user_id, status FROM attendance")) {
+                while (rs.next()) {
+                    s.attendance.put(rs.getInt("course_id") + "|" + rs.getString("att_date") + "|" + rs.getInt("user_id"), rs.getString("status"));
+                }
+            }
+
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT * FROM assignments ORDER BY id")) {
+                while (rs.next()) {
+                    Assignment a = new Assignment();
+                    a.id = rs.getInt("id");
+                    a.courseId = rs.getInt("course_id");
+                    a.title = rs.getString("title");
+                    a.description = rs.getString("description");
+                    a.dueDate = rs.getString("due_date");
+                    a.earlyBonusCoins = rs.getInt("early_bonus_coins");
+                    s.assignments.put(a.id, a);
+                    maxId = Math.max(maxId, a.id);
+                }
+            }
+
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT * FROM submissions ORDER BY id")) {
+                while (rs.next()) {
+                    Submission sub = new Submission();
+                    sub.id = rs.getInt("id");
+                    sub.assignmentId = rs.getInt("assignment_id");
+                    sub.studentId = rs.getInt("student_id");
+                    sub.answer = rs.getString("answer");
+                    sub.link = rs.getString("link");
+                    sub.updatedAt = rs.getString("updated_at");
+                    sub.feedback = rs.getString("feedback");
+                    int g = rs.getInt("grade");
+                    sub.grade = rs.wasNull() ? null : g;
+                    sub.coinAwarded = rs.getBoolean("coin_awarded");
+                    s.submissions.put(sub.assignmentId + "|" + sub.studentId, sub);
+                    maxId = Math.max(maxId, sub.id);
+                }
+            }
+
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT * FROM coin_transactions ORDER BY id DESC LIMIT 1000")) {
+                while (rs.next()) {
+                    CoinTx tx = new CoinTx();
+                    tx.id = rs.getInt("id");
+                    tx.userId = rs.getInt("user_id");
+                    tx.amount = rs.getInt("amount");
+                    tx.status = rs.getString("status");
+                    tx.reason = rs.getString("reason");
+                    tx.createdAt = rs.getString("created_at");
+                    s.coinTxs.add(tx);
+                    maxId = Math.max(maxId, tx.id);
+                }
+            }
+
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT * FROM parent_alerts ORDER BY id DESC LIMIT 500")) {
+                while (rs.next()) {
+                    ParentAlert pa = new ParentAlert();
+                    pa.id = rs.getInt("id");
+                    pa.studentId = rs.getInt("student_id");
+                    pa.parentPhone = nvl(rs.getString("parent_phone"));
+                    pa.parentName = nvl(rs.getString("parent_name"));
+                    pa.channel = nvl(rs.getString("channel"));
+                    pa.message = nvl(rs.getString("message"));
+                    pa.createdAt = nvl(rs.getString("created_at"));
+                    pa.sent = rs.getBoolean("sent");
+                    s.parentAlerts.add(pa);
+                    maxId = Math.max(maxId, pa.id);
+                }
+            }
+
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT * FROM student_news ORDER BY id DESC")) {
+                while (rs.next()) {
+                    StudentNews n = new StudentNews();
+                    n.id = rs.getInt("id");
+                    n.authorId = rs.getInt("author_id");
+                    n.authorName = nvl(rs.getString("author_name"));
+                    n.title = nvl(rs.getString("title"));
+                    n.body = nvl(rs.getString("body"));
+                    n.status = nvl(rs.getString("status"));
+                    n.createdAt = nvl(rs.getString("created_at"));
+                    n.rewardCoins = rs.getInt("reward_coins");
+                    s.newsItems.put(n.id, n);
+                    maxId = Math.max(maxId, n.id);
+                }
+            }
+
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT * FROM vacancies ORDER BY id DESC")) {
+                while (rs.next()) {
+                    Vacancy v = new Vacancy();
+                    v.id = rs.getInt("id");
+                    v.company = nvl(rs.getString("company"));
+                    v.title = nvl(rs.getString("title"));
+                    v.location = nvl(rs.getString("location"));
+                    v.salary = nvl(rs.getString("salary"));
+                    v.requirements = nvl(rs.getString("requirements"));
+                    v.status = nvl(rs.getString("status"));
+                    v.minScore = rs.getInt("min_score");
+                    s.vacancies.put(v.id, v);
+                    maxId = Math.max(maxId, v.id);
+                }
+            }
+
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT * FROM vacancy_applications ORDER BY id DESC")) {
+                while (rs.next()) {
+                    VacancyApplication va = new VacancyApplication();
+                    va.id = rs.getInt("id");
+                    va.vacancyId = rs.getInt("vacancy_id");
+                    va.studentId = rs.getInt("student_id");
+                    va.note = nvl(rs.getString("note"));
+                    va.status = nvl(rs.getString("status"));
+                    va.appliedAt = nvl(rs.getString("applied_at"));
+                    s.vacancyApps.add(va);
+                    maxId = Math.max(maxId, va.id);
+                }
+            }
+
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT time, actor, role, action, detail FROM audit_logs ORDER BY id ASC LIMIT 500")) {
+                while (rs.next()) {
+                    AuditEntry e = new AuditEntry();
+                    e.time = rs.getString("time");
+                    e.actor = rs.getString("actor");
+                    e.role = rs.getString("role");
+                    e.action = rs.getString("action");
+                    e.detail = rs.getString("detail");
+                    s.auditLogs.add(e);
+                }
+            }
+
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT key, value FROM settings")) {
+                while (rs.next()) {
+                    switch (rs.getString("key")) {
+                        case "homeVideo" -> s.homeVideo = rs.getString("value");
+                        case "logo" -> s.logo = rs.getString("value");
+                        case "certBackground" -> s.certBackground = rs.getString("value");
+                        case "coinRateUzs" -> {
+                            try { s.coinRateUzs = Integer.parseInt(rs.getString("value")); } catch (Exception ignored) {}
+                        }
+                        case "maxDiscountPct" -> {
+                            try { s.maxDiscountPct = Integer.parseInt(rs.getString("value")); } catch (Exception ignored) {}
+                        }
+                    }
+                }
+            }
+
+            s.nextId = maxId + 1;
+            if (s.findLogin("owner") == null) {
+                s.addUser("owner", "Platforma egasi", "OWNER", OWNER_PAROL);
+                s.save();
+            }
+        }
+        return s;
+    }
+
+    static String nvl(String v) { return v == null ? "" : v; }
+
+    synchronized void save() throws IOException {
+        try (Connection c = connect()) {
+            c.setAutoCommit(false);
+            try {
+                try (Statement st = c.createStatement()) {
+                    st.execute("TRUNCATE TABLE vacancy_applications, vacancies, student_news, parent_alerts, coin_transactions, user_courses, user_completed_lessons, user_scores, attendance, submissions, assignments, lessons, users, courses, audit_logs, settings RESTART IDENTITY");
+                }
+
+                try (PreparedStatement ps = c.prepareStatement("INSERT INTO courses (id, title, icon, cert_template, cert_code) VALUES (?, ?, ?, ?, ?)")) {
+                    for (Course item : courses.values()) {
+                        ps.setInt(1, item.id);
+                        ps.setString(2, item.title);
+                        ps.setString(3, item.icon);
+                        ps.setString(4, item.certTemplate);
+                        ps.setString(5, item.certCode);
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+
+                try (PreparedStatement ps = c.prepareStatement("""
+                    INSERT INTO users (id, login, name, role, salt, hash, phone, region, district, address, parent_name, parent_phone, parent_telegram, streak_days, last_study_date, pending_coins, verified_coins)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """)) {
+                    for (User u : users.values()) {
+                        ps.setInt(1, u.id);
+                        ps.setString(2, u.login);
+                        ps.setString(3, u.name);
+                        ps.setString(4, u.role);
+                        ps.setBytes(5, u.salt);
+                        ps.setBytes(6, u.hash);
+                        ps.setString(7, nvl(u.phone));
+                        ps.setString(8, nvl(u.region));
+                        ps.setString(9, nvl(u.district));
+                        ps.setString(10, nvl(u.address));
+                        ps.setString(11, nvl(u.parentName));
+                        ps.setString(12, nvl(u.parentPhone));
+                        ps.setString(13, nvl(u.parentTelegram));
+                        ps.setInt(14, u.streakDays);
+                        ps.setString(15, nvl(u.lastStudyDate));
+                        ps.setInt(16, u.pendingCoins);
+                        ps.setInt(17, u.verifiedCoins);
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+
+                try (PreparedStatement ps = c.prepareStatement("INSERT INTO user_courses (user_id, course_id) VALUES (?, ?) ON CONFLICT DO NOTHING")) {
+                    for (User u : users.values()) {
+                        if (u.courses == null) continue;
+                        for (Integer cid : u.courses) {
+                            if (!courses.containsKey(cid)) continue;
+                            ps.setInt(1, u.id);
+                            ps.setInt(2, cid);
+                            ps.addBatch();
+                        }
+                    }
+                    ps.executeBatch();
+                }
+
+                try (PreparedStatement ps = c.prepareStatement("INSERT INTO lessons (id, course_id, title, text, video, check_question, check_answer) VALUES (?, ?, ?, ?, ?, ?, ?)")) {
+                    for (Lesson l : lessons.values()) {
+                        if (!courses.containsKey(l.courseId)) continue;
+                        ps.setInt(1, l.id);
+                        ps.setInt(2, l.courseId);
+                        ps.setString(3, l.title);
+                        ps.setString(4, l.text);
+                        ps.setString(5, l.video);
+                        ps.setString(6, nvl(l.checkQuestion));
+                        ps.setString(7, nvl(l.checkAnswer));
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+
+                try (PreparedStatement ps = c.prepareStatement("INSERT INTO user_completed_lessons (user_id, lesson_id) VALUES (?, ?) ON CONFLICT DO NOTHING")) {
+                    for (User u : users.values()) {
+                        if (u.completedLessons == null) continue;
+                        for (Integer lid : u.completedLessons) {
+                            if (!lessons.containsKey(lid)) continue;
+                            ps.setInt(1, u.id);
+                            ps.setInt(2, lid);
+                            ps.addBatch();
+                        }
+                    }
+                    ps.executeBatch();
+                }
+
+                try (PreparedStatement ps = c.prepareStatement("INSERT INTO user_scores (user_id, course_id, score, score_date) VALUES (?, ?, ?, ?)")) {
+                    for (User u : users.values()) {
+                        if (u.scores == null) continue;
+                        for (var e : u.scores.entrySet()) {
+                            if (!courses.containsKey(e.getKey()) || e.getValue() == null) continue;
+                            ps.setInt(1, u.id);
+                            ps.setInt(2, e.getKey());
+                            ps.setInt(3, e.getValue());
+                            ps.setString(4, u.scoreDates != null ? u.scoreDates.get(e.getKey()) : null);
+                            ps.addBatch();
+                        }
+                    }
+                    ps.executeBatch();
+                }
+
+                try (PreparedStatement ps = c.prepareStatement("INSERT INTO attendance (course_id, att_date, user_id, status) VALUES (?, ?, ?, ?)")) {
+                    for (var e : attendance.entrySet()) {
+                        String[] p = e.getKey().split("\\|");
+                        if (p.length != 3) continue;
+                        int cid = Integer.parseInt(p[0]);
+                        int uid = Integer.parseInt(p[2]);
+                        if (!courses.containsKey(cid) || !users.containsKey(uid)) continue;
+                        ps.setInt(1, cid);
+                        ps.setString(2, p[1]);
+                        ps.setInt(3, uid);
+                        ps.setString(4, e.getValue());
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+
+                try (PreparedStatement ps = c.prepareStatement("INSERT INTO assignments (id, course_id, title, description, due_date, early_bonus_coins) VALUES (?, ?, ?, ?, ?, ?)")) {
+                    for (Assignment a : assignments.values()) {
+                        if (!courses.containsKey(a.courseId)) continue;
+                        ps.setInt(1, a.id);
+                        ps.setInt(2, a.courseId);
+                        ps.setString(3, a.title);
+                        ps.setString(4, a.description);
+                        ps.setString(5, a.dueDate);
+                        ps.setInt(6, a.earlyBonusCoins);
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+
+                try (PreparedStatement ps = c.prepareStatement("INSERT INTO submissions (id, assignment_id, student_id, answer, link, updated_at, feedback, grade, coin_awarded) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+                    for (Submission sub : submissions.values()) {
+                        if (!assignments.containsKey(sub.assignmentId) || !users.containsKey(sub.studentId)) continue;
+                        ps.setInt(1, sub.id);
+                        ps.setInt(2, sub.assignmentId);
+                        ps.setInt(3, sub.studentId);
+                        ps.setString(4, sub.answer);
+                        ps.setString(5, sub.link);
+                        ps.setString(6, sub.updatedAt);
+                        ps.setString(7, sub.feedback);
+                        if (sub.grade == null) ps.setNull(8, Types.INTEGER);
+                        else ps.setInt(8, sub.grade);
+                        ps.setBoolean(9, sub.coinAwarded);
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+
+                try (PreparedStatement ps = c.prepareStatement("INSERT INTO coin_transactions (id, user_id, amount, status, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)")) {
+                    for (CoinTx tx : coinTxs) {
+                        if (!users.containsKey(tx.userId)) continue;
+                        ps.setInt(1, tx.id);
+                        ps.setInt(2, tx.userId);
+                        ps.setInt(3, tx.amount);
+                        ps.setString(4, tx.status);
+                        ps.setString(5, tx.reason);
+                        ps.setString(6, tx.createdAt);
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+
+                try (PreparedStatement ps = c.prepareStatement("INSERT INTO parent_alerts (id, student_id, parent_phone, parent_name, channel, message, created_at, sent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")) {
+                    for (ParentAlert pa : parentAlerts) {
+                        if (!users.containsKey(pa.studentId)) continue;
+                        ps.setInt(1, pa.id);
+                        ps.setInt(2, pa.studentId);
+                        ps.setString(3, nvl(pa.parentPhone));
+                        ps.setString(4, nvl(pa.parentName));
+                        ps.setString(5, nvl(pa.channel));
+                        ps.setString(6, nvl(pa.message));
+                        ps.setString(7, nvl(pa.createdAt));
+                        ps.setBoolean(8, pa.sent);
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+
+                try (PreparedStatement ps = c.prepareStatement("INSERT INTO student_news (id, author_id, author_name, title, body, status, created_at, reward_coins) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")) {
+                    for (StudentNews n : newsItems.values()) {
+                        ps.setInt(1, n.id);
+                        ps.setInt(2, n.authorId);
+                        ps.setString(3, nvl(n.authorName));
+                        ps.setString(4, nvl(n.title));
+                        ps.setString(5, nvl(n.body));
+                        ps.setString(6, nvl(n.status));
+                        ps.setString(7, nvl(n.createdAt));
+                        ps.setInt(8, n.rewardCoins);
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+
+                try (PreparedStatement ps = c.prepareStatement("INSERT INTO vacancies (id, company, title, location, salary, requirements, status, min_score) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")) {
+                    for (Vacancy v : vacancies.values()) {
+                        ps.setInt(1, v.id);
+                        ps.setString(2, nvl(v.company));
+                        ps.setString(3, nvl(v.title));
+                        ps.setString(4, nvl(v.location));
+                        ps.setString(5, nvl(v.salary));
+                        ps.setString(6, nvl(v.requirements));
+                        ps.setString(7, nvl(v.status));
+                        ps.setInt(8, v.minScore);
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+
+                try (PreparedStatement ps = c.prepareStatement("INSERT INTO vacancy_applications (id, vacancy_id, student_id, note, status, applied_at) VALUES (?, ?, ?, ?, ?, ?)")) {
+                    for (VacancyApplication va : vacancyApps) {
+                        if (!vacancies.containsKey(va.vacancyId) || !users.containsKey(va.studentId)) continue;
+                        ps.setInt(1, va.id);
+                        ps.setInt(2, va.vacancyId);
+                        ps.setInt(3, va.studentId);
+                        ps.setString(4, nvl(va.note));
+                        ps.setString(5, nvl(va.status));
+                        ps.setString(6, nvl(va.appliedAt));
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+
+                try (PreparedStatement ps = c.prepareStatement("INSERT INTO audit_logs (time, actor, role, action, detail) VALUES (?, ?, ?, ?, ?)")) {
+                    for (AuditEntry e : auditLogs) {
+                        ps.setString(1, e.time);
+                        ps.setString(2, e.actor);
+                        ps.setString(3, e.role);
+                        ps.setString(4, e.action);
+                        ps.setString(5, e.detail);
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+
+                try (PreparedStatement ps = c.prepareStatement("INSERT INTO settings (key, value) VALUES (?, ?)")) {
+                    if (homeVideo != null) { ps.setString(1, "homeVideo"); ps.setString(2, homeVideo); ps.addBatch(); }
+                    if (logo != null) { ps.setString(1, "logo"); ps.setString(2, logo); ps.addBatch(); }
+                    if (certBackground != null) { ps.setString(1, "certBackground"); ps.setString(2, certBackground); ps.addBatch(); }
+                    ps.setString(1, "coinRateUzs"); ps.setString(2, String.valueOf(coinRateUzs)); ps.addBatch();
+                    ps.setString(1, "maxDiscountPct"); ps.setString(2, String.valueOf(maxDiscountPct)); ps.addBatch();
+                    ps.executeBatch();
+                }
+
+                c.commit();
+                this.dirty = false;
+            } catch (Exception ex) {
+                c.rollback();
+                throw ex;
+            }
+        } catch (SQLException e) {
+            throw new IOException("PostgreSQL ga saqlashda xatolik: " + e.getMessage(), e);
+        }
+    }
+
+    synchronized void saveIfDirty() throws IOException { if (this.dirty) save(); }
+
+    synchronized Path backupNow() throws IOException {
+        Files.createDirectories(BACKUPS);
+        String stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"));
+        Path target = BACKUPS.resolve("pg-snapshot-" + stamp + ".bin");
+        try (var out = new ObjectOutputStream(new BufferedOutputStream(Files.newOutputStream(target)))) {
+            out.writeObject(this);
+        } catch (IOException ignored) { return target; }
+        this.lastBackupMillis = System.currentTimeMillis();
+        return target;
+    }
+
+    synchronized void backupIfNeeded(long minIntervalMillis) throws IOException {
+        if (System.currentTimeMillis() - this.lastBackupMillis >= minIntervalMillis) backupNow();
+    }
+
+    Course addCourse(String title, String icon) {
+        Course c = new Course();
+        c.id = nextId++; c.title = title; c.icon = icon;
+        c.certCode = "C" + c.id;
+        courses.put(c.id, c);
+        markDirty();
+        return c;
+    }
+
+    User addUser(String login, String name, String role, String password) throws Exception {
+        User u = new User();
+        u.id = nextId++; u.login = login; u.name = name; u.role = role;
+        setPassword(u, password);
+        users.put(u.id, u);
+        markDirty();
+        return u;
+    }
+
+    User findLogin(String login) {
+        if (login == null) return null;
+        return users.values().stream().filter(u -> login.equalsIgnoreCase(u.login)).findFirst().orElse(null);
+    }
+
+    static void setPassword(User u, String password) throws Exception {
+        u.salt = new byte[16];
+        new SecureRandom().nextBytes(u.salt);
+        u.hash = hash(password, u.salt);
+    }
+
+    static byte[] hash(String password, byte[] salt) throws Exception {
+        KeySpec spec = new PBEKeySpec(password.toCharArray(), salt, 120_000, 256);
+        return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded();
+    }
+
+    static String randomText(int n) {
+        String abc = "abcdefghjkmnpqrstuvwxyz23456789";
+        var r = new SecureRandom();
+        var b = new StringBuilder();
+        for (int i = 0; i < n; i++) b.append(abc.charAt(r.nextInt(abc.length())));
+        return b.toString();
+    }
+}==================== web/index.html ====================
+<!doctype html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b1437">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Top School">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="manifest" href="/manifest.json">
+<link rel="stylesheet" href="/app.css">
+<title>Top School Academy</title>
+</head>
+<body>
+<main id="app"></main>
+<nav id="nav"></nav>
+<div id="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>
+==================== web/sw.js ====================
+self.addEventListener('fetch', () => {});
