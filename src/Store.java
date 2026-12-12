@@ -140,7 +140,12 @@ public class Store implements Serializable {
     String homeVideo, logo, certBackground;
 
     static Connection connect() throws SQLException {
-        String rawUrl = System.getenv().getOrDefault("DB_URL", DB_URL).trim();
+        String envDbUrl = System.getenv("DB_URL");
+        String envDatabaseUrl = System.getenv("DATABASE_URL");
+        String rawUrl = (envDbUrl != null && !envDbUrl.isBlank())
+                ? envDbUrl.trim()
+                : ((envDatabaseUrl != null && !envDatabaseUrl.isBlank()) ? envDatabaseUrl.trim() : DB_URL).trim();
+
         String envUser = System.getenv("DB_USER");
         String envPass = System.getenv("DB_PASS");
 
