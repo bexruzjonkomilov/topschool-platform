@@ -69,6 +69,7 @@ public class Ai {
 
         int lastStatus = 502;
         boolean networkIssue = false;
+        String lastErrorDetail = "";
 
         for (String model : MODELS) {
             String url = API_BASE + model + ":generateContent?key=" + apiKey;
@@ -101,6 +102,7 @@ public class Ai {
 
                 lastStatus = r.statusCode();
                 System.out.println("AI xatosi [" + model + ", " + attempt + "-urinish] " + r.statusCode() + ": " + r.body());
+                lastErrorDetail = r.body();
 
                 if (r.statusCode() == 503 || r.statusCode() == 429 || r.statusCode() >= 500) {
                     if (attempt < attempts) {
@@ -116,7 +118,9 @@ public class Ai {
         if (networkIssue) {
             throw new Main.Fail(502, "Internet yoki Gemini serverga ulanishda vaqtinchalik kechikish bo‘ldi. Qayta yuboring.");
         }
-        throw new Main.Fail(502, "AI vaqtincha javob bermadi (xato " + lastStatus + "). Kalit yoki kvotani tekshiring.");
+        String detail = lastErrorDetail == null ? "" : lastErrorDetail.replaceAll("\\s+", " ").trim();
+        if (detail.length() > 300) detail = detail.substring(0, 300) + "...";
+        throw new Main.Fail(502, "AI vaqtincha javob bermadi (xato " + lastStatus + "). " + (detail.isEmpty() ? "Kalit yoki kvotani tekshiring." : detail));
     }
 
     private static void sleepMs(long ms) {
