@@ -19,13 +19,19 @@ public class Ai {
             .build();
 
     static String ask(Store.User me, String lessons, Map<String, String> f) throws Exception {
+        String apiKey = "";
         Path keyFile = Store.DIR.resolve("ai-key.txt");
-        if (!Files.exists(keyFile)) {
-            throw new Main.Fail(400, "AI hali ulanmagan (data/ai-key.txt yo‘q)");
+        if (Files.exists(keyFile)) {
+            apiKey = Files.readString(keyFile).trim();
         }
-        String apiKey = Files.readString(keyFile).trim();
         if (apiKey.isEmpty()) {
-            throw new Main.Fail(400, "data/ai-key.txt bo‘sh");
+            String envKey = System.getenv("GEMINI_API_KEY");
+            if (envKey != null) {
+                apiKey = envKey.trim();
+            }
+        }
+        if (apiKey.isEmpty()) {
+            throw new Main.Fail(400, "AI hali ulanmagan (GEMINI_API_KEY yoki data/ai-key.txt yo‘q)");
         }
 
         String question = Main.need(f, "message").trim();
