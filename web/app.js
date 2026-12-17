@@ -856,7 +856,21 @@ document.addEventListener('submit', async e => {
     const data2 = {message: data.message};
     chat.filter(m => m.ok).slice(-6).forEach((m, i) => { data2['q' + i] = m.q; data2['a' + i] = m.a; });
     const m = {q: data.message}; chat.push(m); waiting = true; drawChat();
-    try { m.a = (await api('/api/ai', data2)).answer; m.ok = true; } catch (err) { m.a = '⚠️ ' + err.message; }
+    try {
+      const r = await fetch('https://topschool-ai.onrender.com/api/chat', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(data2)
+      });
+      const raw = await r.text();
+      if (!r.ok) throw new Error(raw || ('HTTP ' + r.status));
+      let out = raw;
+      try { const j = JSON.parse(raw); out = j.answer ?? j.reply ?? j.message ?? raw; } catch (_) {}
+      m.a = String(out);
+      m.ok = true;
+    } catch (err) {
+      m.a = '⚠️ ' + err.message;
+    }
     waiting = false; return drawChat();
   }
   if (f.querySelector('[name=c]')) { data.courses = [...f.querySelectorAll('[name=c]:checked')].map(i => i.value).join(','); delete data.c; }
