@@ -140,6 +140,7 @@ public class Store implements Serializable {
                 course.certCode = c[2];
             }
             s.addUser("owner", "Platforma egasi", "OWNER", OWNER_PAROL);
+            s.logo = "logo.jpg";
         }
 
         ensureField(s, "users", new LinkedHashMap<Integer, User>());
@@ -159,6 +160,26 @@ public class Store implements Serializable {
         for (Course c : s.courses.values()) {
             if (c.certCode == null || c.certCode.isBlank()) {
                 c.certCode = "C" + c.id;
+            }
+        }
+        if ((s.logo == null || s.logo.isBlank()) && Files.exists(UPLOADS.resolve("logo.jpg"))) {
+            s.logo = "logo.jpg";
+        }
+        if (s.lessons.isEmpty() && !s.courses.isEmpty()) {
+            int firstCourseId = s.courses.keySet().iterator().next();
+            String[][] threeLessons = {
+                {"1-Dars: Kirish va asosiy tushunchalar", "Platforma bilan ishlash va mavzuning nazariy asoslari.", ""},
+                {"2-Dars: Amaliy mashq va misollar", "Amaliy topshiriqlar va real vaziyatlarda qo‘llash.", ""},
+                {"3-Dars: Mustahkamlash va yakuniy tayyorgarlik", "O‘tilgan mavzularni takrorlash va sinovga tayyorlanish.", ""}
+            };
+            for (String[] l : threeLessons) {
+                Lesson item = new Lesson();
+                item.id = s.nextId++;
+                item.courseId = firstCourseId;
+                item.title = l[0];
+                item.text = l[1];
+                item.video = l[2];
+                s.lessons.put(item.id, item);
             }
         }
 
